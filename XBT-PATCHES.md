@@ -1,8 +1,8 @@
 # XBT patches to rust-lightning
 
-`xbt-patches-0.2.9` is [`lightningdevkit/rust-lightning`](https://github.com/lightningdevkit/rust-lightning)
-**v0.2.9** with changes that make LDK speak Lightning on the Bitcoin BLAKE2b chain (XBT). (`xbt-patches` is the
-same work on v0.2.7.) Every changed line carries a `// FORTIS XBT: <why>` comment; this file lists them.
+`xbt-patches` (also published as `xbt-patches-0.2.9`) is [`lightningdevkit/rust-lightning`](https://github.com/lightningdevkit/rust-lightning)
+**v0.2.9** with changes that make LDK speak Lightning on the Bitcoin BLAKE2b chain (XBT). (The same work on v0.2.7 is the
+tag `xbt-patches-v0.2.7`.) Every changed line carries a `// FORTIS XBT: <why>` comment; this file lists them.
 
 Every bilateral signature (commitment, closing, HTLC) is unified (`SIGHASH_UNIFIED`, Knots PR #357) exactly
 when the channel's `ChannelTypeFeatures::requires_unified_sigs()` is true (`xbt::is_unified`), whether we create it
