@@ -1,3 +1,16 @@
+> **This is a fork, not upstream LDK.** The `xbt-patches` branch is
+> [`lightningdevkit/rust-lightning`](https://github.com/lightningdevkit/rust-lightning) **v0.2.7** with
+> changes that make it speak Lightning on the Bitcoin BLAKE2b chain (XBT) as well as on Bitcoin:
+> per-channel `SIGHASH_UNIFIED` commitment, closing and HTLC signatures (Knots PR #357), the
+> `option_blake2b` feature bit, BOLT 12 chain checks, a gossip floor height and LND interop tweaks.
+> Every changed line is marked `// FORTIS XBT: <why>`, and [`XBT-PATCHES.md`](XBT-PATCHES.md) lists them all.
+> A node that doesn't enable XBT behaves as upstream does. It is not proposed upstream, because it is specific to
+> one chain; use [upstream](https://github.com/lightningdevkit/rust-lightning) unless you need XBT.
+> Not audited or endorsed by the LDK project. Used by the [Fortis wallet](https://github.com/fortistechlabs/fortis).
+>
+> `XBT-PATCHES.md` also records a small change that isn't XBT-specific (fewer confirmations for small inbound
+> channels); that one lives in the `ldk-node` fork.
+
 Rust-Lightning
 ==============
 
