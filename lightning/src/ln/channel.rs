@@ -24,7 +24,7 @@ use bitcoin::hashes::Hash;
 use bitcoin::secp256k1::constants::PUBLIC_KEY_SIZE;
 use bitcoin::secp256k1::{ecdsa::Signature, Secp256k1};
 use bitcoin::secp256k1::{PublicKey, SecretKey};
-use bitcoin::{secp256k1, sighash, FeeRate, Sequence, TxIn};
+use bitcoin::{secp256k1, FeeRate, Sequence, TxIn}; // FORTIS XBT: dropped unused sighash import (digests go through crate::xbt)
 
 use crate::blinded_path::message::BlindedMessagePath;
 use crate::chain::chaininterface::{
@@ -3259,7 +3259,9 @@ where
 		let initial_commitment_tx = commitment_data.tx;
 		let trusted_tx = initial_commitment_tx.trust();
 		let initial_commitment_bitcoin_tx = trusted_tx.built_transaction();
-		let sighash = initial_commitment_bitcoin_tx.get_sighash_all(&funding_script, self.funding().get_value_satoshis());
+		// FORTIS XBT: the peer's signature is checked against the digest the channel type names.
+		let unified = crate::xbt::is_unified(self.funding().get_channel_type());
+		let sighash = initial_commitment_bitcoin_tx.get_sighash_all(&funding_script, self.funding().get_value_satoshis(), unified);
 		// They sign the holder commitment transaction...
 		log_trace!(logger, "Checking {} tx signature {} by key {} against tx {} (sighash {}) with redeemscript {} for channel {}.",
 			self.received_msg(), log_bytes!(sig.serialize_compact()[..]), log_bytes!(self.funding().counterparty_funding_pubkey().serialize()),
@@ -5028,7 +5030,10 @@ where
 		let commitment_txid = {
 			let trusted_tx = commitment_data.tx.trust();
 			let bitcoin_tx = trusted_tx.built_transaction();
-			let sighash = bitcoin_tx.get_sighash_all(&funding_script, funding.get_value_satoshis());
+			// FORTIS XBT: the peer's signature is checked against the digest the channel type names.
+			let unified = crate::xbt::is_unified(funding.get_channel_type());
+			let sighash =
+				bitcoin_tx.get_sighash_all(&funding_script, funding.get_value_satoshis(), unified);
 
 			log_trace!(logger, "Checking commitment tx signature {} by key {} against tx {} (sighash {}) with redeemscript {} in channel {}",
 				log_bytes!(msg.signature.serialize_compact()[..]),
@@ -5089,15 +5094,13 @@ where
 			} else {
 				EcdsaSighashType::All
 			};
-			let htlc_sighash = hash_to_message!(
-				&sighash::SighashCache::new(&htlc_tx)
-					.p2wsh_signature_hash(
-						0,
-						&htlc_redeemscript,
-						htlc.to_bitcoin_amount(),
-						htlc_sighashtype
-					)
-					.unwrap()[..]
+			let htlc_sighash = crate::xbt::p2wsh_sighash(
+				&htlc_tx,
+				0,
+				&htlc_redeemscript,
+				htlc.to_bitcoin_amount(),
+				htlc_sighashtype,
+				crate::xbt::is_unified(channel_type), // FORTIS XBT: channel type
 			);
 			log_trace!(logger, "Checking HTLC tx signature {} by key {} against tx {} (sighash {}) with redeemscript {} in channel {}.",
 				log_bytes!(counterparty_sig.serialize_compact()[..]),
@@ -6278,7 +6281,13 @@ where
 		{
 			return Err(());
 		}
-		if funding.get_channel_type() == &ChannelTypeFeatures::only_static_remote_key() {
+		// FORTIS XBT: an XBT node's last option is static_remote_key + unified_sigs
+		// (`get_initial_channel_type` always adds unified_sigs), not plain static_remote_key.
+		let mut last_option = ChannelTypeFeatures::only_static_remote_key(); // FORTIS XBT: as above
+		if user_config.is_xbt() { // FORTIS XBT: as above
+			last_option.set_unified_sigs_required(); // FORTIS XBT: as above
+		} // FORTIS XBT: as above
+		if funding.get_channel_type() == &last_option { // FORTIS XBT: compare with the XBT last option
 			// We've exhausted our options
 			return Err(());
 		}
@@ -9165,6 +9174,7 @@ where
 						&self.funding.channel_transaction_parameters,
 						tx,
 						splice_input_index as usize,
+						&signing_session.unsigned_tx().prevouts(), // FORTIS XBT: every input's prevout
 						&self.context.secp_ctx,
 					),
 					#[cfg(taproot)]
@@ -9182,8 +9192,9 @@ where
 			witnesses,
 			shared_input_signature,
 		};
+		let unified = crate::xbt::is_unified(self.funding.get_channel_type()); // FORTIS XBT: channel type
 		let (tx_signatures, funding_tx) = signing_session
-			.provide_holder_witnesses(tx_signatures, &self.context.secp_ctx)
+			.provide_holder_witnesses(tx_signatures, &self.context.secp_ctx, unified) // FORTIS XBT: `unified`
 			.map_err(|err| APIError::APIMisuseError { err })?;
 
 		let logger = WithChannelContext::from(logger, &self.context, None);
@@ -9252,8 +9263,34 @@ where
 			}
 		}
 
-		let (holder_tx_signatures, funding_tx) =
-			signing_session.received_tx_signatures(msg).map_err(|msg| ChannelError::Warn(msg))?;
+		// FORTIS XBT (to `received_tx_signatures`): check the counterparty's shared input
+		// signature against the digest the channel type names (unified over every prevout, or
+		// BIP 143). LDK does not check it, and on XBT a signature over the wrong digest would
+		// only show when the splice transaction is rejected.
+		let unified = crate::xbt::is_unified(self.funding.get_channel_type());
+		if let (Some(idx), Some(sig)) =
+			(signing_session.unsigned_tx().shared_input_index(), msg.shared_input_signature.as_ref())
+		{
+			let tx = signing_session.unsigned_tx().tx();
+			let prevouts = signing_session.unsigned_tx().prevouts();
+			let msg_hash = crate::xbt::sighash_with_prevouts(
+				tx,
+				&prevouts,
+				idx as usize,
+				&self.funding.get_funding_redeemscript(),
+				EcdsaSighashType::All,
+				unified,
+			);
+			let pubkey = self.funding.counterparty_funding_pubkey();
+			if self.context.secp_ctx.verify_ecdsa(&msg_hash, sig, pubkey).is_err() {
+				return Err(ChannelError::Warn(
+					"Invalid shared input signature in tx_signatures".to_owned(),
+				));
+			}
+		}
+		let (holder_tx_signatures, funding_tx) = signing_session
+			.received_tx_signatures(msg, unified)
+			.map_err(|msg| ChannelError::Warn(msg))?;
 
 		let logger = WithChannelContext::from(logger, &self.context, None);
 		log_info!(
@@ -9713,7 +9750,8 @@ where
 						let signed_tx = if let (Some(ClosingSigned { signature, .. }), Some(counterparty_sig)) =
 							(closing_signed.as_ref(), self.context.last_received_closing_sig) {
 							let funding_redeemscript = self.funding.get_funding_redeemscript();
-							let sighash = closing_tx.trust().get_sighash_all(&funding_redeemscript, self.funding.get_value_satoshis());
+							let unified = crate::xbt::is_unified(self.funding.get_channel_type()); // FORTIS XBT: channel type
+							let sighash = closing_tx.trust().get_sighash_all(&funding_redeemscript, self.funding.get_value_satoshis(), unified);
 							debug_assert!(self.context.secp_ctx.verify_ecdsa(&sighash, &counterparty_sig,
 																			 &self.funding.get_counterparty_pubkeys().funding_pubkey).is_ok());
 							Some(self.build_signed_closing_transaction(&closing_tx, &counterparty_sig, signature))
@@ -10660,10 +10698,12 @@ where
 
 		let funding_key = self.funding.get_holder_pubkeys().funding_pubkey.serialize();
 		let counterparty_funding_key = self.funding.counterparty_funding_pubkey().serialize();
+		// FORTIS XBT: both closing signatures are bilateral, unified when the channel type says so.
+		let unified = crate::xbt::is_unified(self.funding.get_channel_type());
 		let mut holder_sig = sig.serialize_der().to_vec();
-		holder_sig.push(EcdsaSighashType::All as u8);
+		holder_sig.push(crate::xbt::hash_type(EcdsaSighashType::All, unified)); // FORTIS XBT: channel type
 		let mut cp_sig = counterparty_sig.serialize_der().to_vec();
-		cp_sig.push(EcdsaSighashType::All as u8);
+		cp_sig.push(crate::xbt::hash_type(EcdsaSighashType::All, unified)); // FORTIS XBT: channel type
 		if funding_key[..] < counterparty_funding_key[..] {
 			tx.input[0].witness.push(holder_sig);
 			tx.input[0].witness.push(cp_sig);
@@ -10798,9 +10838,13 @@ where
 		if used_total_fee != msg.fee_satoshis {
 			return Err(ChannelError::close(format!("Remote sent us a closing_signed with a fee other than the value they can claim. Fee in message: {}. Actual closing tx fee: {}", msg.fee_satoshis, used_total_fee)));
 		}
-		let sighash = closing_tx
-			.trust()
-			.get_sighash_all(&funding_redeemscript, self.funding.get_value_satoshis());
+		// FORTIS XBT: the peer's closing signature is checked against the channel type's digest.
+		let unified = crate::xbt::is_unified(self.funding.get_channel_type());
+		let sighash = closing_tx.trust().get_sighash_all(
+			&funding_redeemscript,
+			self.funding.get_value_satoshis(),
+			unified,
+		);
 
 		match self.context.secp_ctx.verify_ecdsa(
 			&sighash,
@@ -10814,9 +10858,11 @@ where
 				skip_remote_output = true;
 				closing_tx =
 					self.build_closing_transaction(msg.fee_satoshis, skip_remote_output)?.0;
-				let sighash = closing_tx
-					.trust()
-					.get_sighash_all(&funding_redeemscript, self.funding.get_value_satoshis());
+				let sighash = closing_tx.trust().get_sighash_all(
+					&funding_redeemscript,
+					self.funding.get_value_satoshis(),
+					unified, // FORTIS XBT: channel type
+				);
 				let res = self.context.secp_ctx.verify_ecdsa(
 					&sighash,
 					&msg.signature,
@@ -12428,6 +12474,14 @@ where
 		Ok(())
 	}
 
+	/// FORTIS XBT: refuses a `splice_init` from a peer that is not on this XBT node's splice
+	/// allow-list, answering with `tx_abort`. No splice was started, so the quiescence entered
+	/// for it ends here (the initiator ends its own when it gets the `tx_abort`).
+	pub(crate) fn refuse_xbt_splice_init(&mut self) -> ChannelError {
+		self.context.channel_state.clear_quiescent();
+		ChannelError::Abort(AbortReason::XbtSpliceNotAllowed)
+	}
+
 	pub(crate) fn splice_init<ES: Deref, L: Deref>(
 		&mut self, msg: &msgs::SpliceInit, our_funding_contribution_satoshis: i64,
 		signer_provider: &SP, entropy_source: &ES, holder_node_id: &PublicKey, minimum_depth: u32,
@@ -13903,6 +13957,7 @@ where
 /// [`msgs::CommonOpenChannelFields`].
 pub(super) fn channel_type_from_open_channel(
 	common_fields: &msgs::CommonOpenChannelFields, our_supported_features: &ChannelTypeFeatures,
+	is_xbt: bool, // FORTIS XBT: from `UserConfig::is_xbt`, replaces the spike's global switch
 ) -> Result<ChannelTypeFeatures, ChannelError> {
 	let channel_type = common_fields.channel_type.as_ref().ok_or_else(|| {
 		ChannelError::close("option_channel_type assumed to be supported".to_owned())
@@ -13930,6 +13985,22 @@ pub(super) fn channel_type_from_open_channel(
 	{
 		return Err(ChannelError::close(
 			"Channel Type cannot require both anchor types".to_owned(),
+		));
+	}
+	// FORTIS XBT: BOLT 2 (lightning-blake2b): the receiver MUST fail an
+	// open whose channel_type lacks option_unified_sigs, and an XBT node never takes anchors.
+	if is_xbt && !channel_type.requires_unified_sigs() {
+		return Err(ChannelError::close(
+			"XBT: channel_type must include option_unified_sigs".to_owned(),
+		));
+	}
+	if is_xbt
+		&& (channel_type.supports_anchors_zero_fee_htlc_tx()
+			|| channel_type.supports_anchors_nonzero_fee_htlc_tx()
+			|| channel_type.supports_anchor_zero_fee_commitments())
+	{
+		return Err(ChannelError::close(
+			"XBT: channel_type must not include anchors".to_owned(),
 		));
 	}
 	// Make sure we support all of the features behind the channel type.
@@ -13966,7 +14037,7 @@ where
 
 		// First check the channel type is known, failing before we do anything else if we don't
 		// support this channel type.
-		let channel_type = channel_type_from_open_channel(&msg.common_fields, our_supported_features)?;
+		let channel_type = channel_type_from_open_channel(&msg.common_fields, our_supported_features, config.is_xbt())?; // FORTIS XBT: is_xbt from config
 
 		let holder_selected_channel_reserve_satoshis = get_holder_selected_channel_reserve_satoshis(msg.common_fields.funding_satoshis, config)
 			.map_err(|()| ChannelError::close(format!("The channel value {} is smaller than {MIN_THEIR_CHAN_RESERVE_SATOSHIS}", msg.common_fields.funding_satoshis)))?;
@@ -14371,7 +14442,7 @@ where
 			"The channel value {channel_value_satoshis} is smaller than their dust limit {their_dust_limit_satoshis}"
 		)))?;
 
-		let channel_type = channel_type_from_open_channel(&msg.common_fields, our_supported_features)?;
+		let channel_type = channel_type_from_open_channel(&msg.common_fields, our_supported_features, config.is_xbt())?; // FORTIS XBT: is_xbt from config
 
 		let counterparty_pubkeys = ChannelPublicKeys {
 			funding_pubkey: msg.common_fields.funding_pubkey,
@@ -14546,20 +14617,29 @@ pub(super) fn get_initial_channel_type(
 		ret.set_scid_privacy_required();
 	}
 
+	// FORTIS XBT: an XBT node never proposes anchor channel types (they are skipped below).
 	// Optionally, if the user would like to negotiate `option_zero_fee_commitments` we set it now.
 	// If they don't understand it (or we don't want it), we check the same conditions for
 	// `option_anchors_zero_fee_htlc_tx`. The counterparty can still refuse the channel and we'll
 	// try to fall back (all the way to `only_static_remotekey`).
-	if config.channel_handshake_config.negotiate_anchor_zero_fee_commitments
+	if !config.is_xbt() // FORTIS XBT: no anchors on XBT
+		&& config.channel_handshake_config.negotiate_anchor_zero_fee_commitments
 		&& their_features.supports_anchor_zero_fee_commitments()
 	{
 		ret.set_anchor_zero_fee_commitments_required();
 		// `option_static_remote_key` is assumed by `option_zero_fee_commitments`.
 		ret.clear_static_remote_key();
-	} else if config.channel_handshake_config.negotiate_anchors_zero_fee_htlc_tx
+	} else if !config.is_xbt() // FORTIS XBT: no anchors on XBT
+		&& config.channel_handshake_config.negotiate_anchors_zero_fee_htlc_tx
 		&& their_features.supports_anchors_zero_fee_htlc_tx()
 	{
 		ret.set_anchors_zero_fee_htlc_tx_required();
+	}
+
+	// FORTIS XBT: BOLT 2 (lightning-blake2b): a node following the
+	// BLAKE2b rules MUST include option_unified_sigs in channel_type.
+	if config.is_xbt() { // FORTIS XBT: per-node config instead of the spike's global switch
+		ret.set_unified_sigs_required();
 	}
 
 	ret
@@ -17308,7 +17388,7 @@ mod tests {
 				let unsigned_tx = trusted_tx.built_transaction();
 				let redeemscript = chan.funding.get_funding_redeemscript();
 				let counterparty_signature = Signature::from_der(&<Vec<u8>>::from_hex($counterparty_sig_hex).unwrap()[..]).unwrap();
-				let sighash = unsigned_tx.get_sighash_all(&redeemscript, chan.funding.get_value_satoshis());
+				let sighash = unsigned_tx.get_sighash_all(&redeemscript, chan.funding.get_value_satoshis(), false); // FORTIS XBT: BOLT 3 vectors are BTC channels
 				log_trace!(logger, "unsigned_tx = {}", serialize(&unsigned_tx.transaction).as_hex());
 				assert!(secp_ctx.verify_ecdsa(&sighash, &counterparty_signature, chan.funding.counterparty_funding_pubkey()).is_ok(), "verify counterparty commitment sig");
 

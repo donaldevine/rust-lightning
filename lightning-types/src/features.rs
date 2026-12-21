@@ -175,6 +175,10 @@ mod sealed {
 			,
 			// Byte 19
 			HtlcHold,
+			// Byte 20 - 63
+			,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,
+			// Byte 64 (FORTIS XBT: feature bits 512-515)
+			Blake2b | UnifiedSigs,
 		]
 	);
 	define_context!(
@@ -208,6 +212,10 @@ mod sealed {
 			,,,,,,,,,,,,
 			// Byte 32
 			DnsResolver,
+			// Byte 33 - 63
+			,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,
+			// Byte 64 (FORTIS XBT: feature bits 512-515)
+			Blake2b | UnifiedSigs,
 		]
 	);
 	define_context!(ChannelContext, []);
@@ -228,9 +236,23 @@ mod sealed {
 		PaymentMetadata,
 		// Byte 7
 		Trampoline,
+		// Byte 8 - 63
+		,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,
+		// Byte 64 (FORTIS XBT: feature bits 512-515)
+		Blake2b,
 	]);
-	define_context!(OfferContext, []);
-	define_context!(InvoiceRequestContext, []);
+	define_context!(OfferContext, [
+		// Byte 0 - 63
+		,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,
+		// Byte 64 (FORTIS XBT: option_blake2b in offers)
+		Blake2b,
+	]);
+	define_context!(InvoiceRequestContext, [
+		// Byte 0 - 63
+		,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,
+		// Byte 64 (FORTIS XBT: option_blake2b in invoice requests)
+		Blake2b,
+	]);
 	define_context!(Bolt12InvoiceContext, [
 		// Byte 0
 		,
@@ -248,6 +270,10 @@ mod sealed {
 		,
 		// Byte 7
 		Trampoline,
+		// Byte 8 - 63
+		,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,
+		// Byte 64 (FORTIS XBT: option_blake2b in BOLT 12 invoices)
+		Blake2b,
 	]);
 	define_context!(BlindedHopContext, []);
 	// This isn't a "real" feature context, and is only used in the channel_type field in an
@@ -271,6 +297,10 @@ mod sealed {
 		,,,,,,,,,,
 		// Byte 17
 		AnchorZeroFeeCommitmentsStaging,
+		// Byte 18 - 63
+		,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,
+		// Byte 64 (FORTIS XBT: feature bits 512-515)
+		UnifiedSigs,
 	]);
 
 	/// Defines a feature with the given bits for the specified [`Context`]s. The generated trait is
@@ -750,6 +780,30 @@ mod sealed {
 		clear_dns_resolution,
 		supports_dns_resolution,
 		requires_dns_resolution
+	);
+
+	// FORTIS XBT: lightning-blake2b/bolts option_blake2b and option_unified_sigs.
+	define_feature!(
+		513,
+		Blake2b,
+		[InitContext, NodeContext, Bolt11InvoiceContext, OfferContext, InvoiceRequestContext, Bolt12InvoiceContext],
+		"Feature flags for `option_blake2b` (follows the BLAKE2b proof of work rules).",
+		set_blake2b_optional,
+		set_blake2b_required,
+		clear_blake2b,
+		supports_blake2b,
+		requires_blake2b
+	);
+	define_feature!(
+		515,
+		UnifiedSigs,
+		[InitContext, NodeContext, ChannelTypeContext],
+		"Feature flags for `option_unified_sigs` (bilateral signatures opt in to SIGHASH_UNIFIED).",
+		set_unified_sigs_optional,
+		set_unified_sigs_required,
+		clear_unified_sigs,
+		supports_unified_sigs,
+		requires_unified_sigs
 	);
 
 	// Note: update the module-level docs when a new feature bit is added!

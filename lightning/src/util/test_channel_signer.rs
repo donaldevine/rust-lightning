@@ -28,11 +28,11 @@ use crate::sync::{Arc, Mutex};
 use core::cmp;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use bitcoin::hashes::Hash;
-use bitcoin::sighash;
+// FORTIS XBT: `Hash` and `sighash` dropped, unused once the HTLC check goes through `crate::xbt`.
 use bitcoin::sighash::EcdsaSighashType;
 use bitcoin::transaction::Transaction;
 use bitcoin::Txid;
+use bitcoin::TxOut; // FORTIS XBT: `sign_splice_shared_input` prevouts
 
 #[cfg(taproot)]
 use crate::ln::msgs::PartialSignatureWithNonce;
@@ -425,14 +425,15 @@ impl EcdsaChannelSigner for TestChannelSigner {
 			} else {
 				EcdsaSighashType::All
 			};
-			let sighash = &sighash::SighashCache::new(&*htlc_tx)
-				.p2wsh_signature_hash(
-					input,
-					&witness_script,
-					htlc_descriptor.htlc.to_bitcoin_amount(),
-					sighash_type,
-				)
-				.unwrap();
+			// FORTIS XBT: the counterparty's HTLC signature is unified when the channel type says so.
+			let sighash = crate::xbt::p2wsh_sighash(
+				&*htlc_tx,
+				input,
+				&witness_script,
+				htlc_descriptor.htlc.to_bitcoin_amount(),
+				sighash_type,
+				crate::xbt::is_unified(channel_type_features),
+			);
 			let countersignatory_htlc_key = HtlcKey::from_basepoint(
 				&secp_ctx,
 				&channel_parameters.counterparty_pubkeys().unwrap().htlc_basepoint,
@@ -441,7 +442,7 @@ impl EcdsaChannelSigner for TestChannelSigner {
 
 			secp_ctx
 				.verify_ecdsa(
-					&hash_to_message!(sighash.as_byte_array()),
+					&sighash, // FORTIS XBT: already a Message
 					&htlc_descriptor.counterparty_sig,
 					&countersignatory_htlc_key.to_public_key(),
 				)
@@ -520,9 +521,11 @@ impl EcdsaChannelSigner for TestChannelSigner {
 
 	fn sign_splice_shared_input(
 		&self, channel_parameters: &ChannelTransactionParameters, tx: &Transaction,
-		input_index: usize, secp_ctx: &Secp256k1<secp256k1::All>,
+		input_index: usize,
+		prevouts: &[TxOut], // FORTIS XBT: every input's prevout, for the unified digest
+		secp_ctx: &Secp256k1<secp256k1::All>,
 	) -> Signature {
-		self.inner.sign_splice_shared_input(channel_parameters, tx, input_index, secp_ctx)
+		self.inner.sign_splice_shared_input(channel_parameters, tx, input_index, prevouts, secp_ctx) // FORTIS XBT: prevouts
 	}
 }
 

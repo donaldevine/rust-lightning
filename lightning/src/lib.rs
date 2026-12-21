@@ -78,6 +78,8 @@ pub mod offers;
 pub mod onion_message;
 pub mod routing;
 pub mod sign;
+// FORTIS XBT: per-call unified sighash for XBT (BLAKE2b) Lightning.
+pub mod xbt;
 
 pub(crate) mod crypto;
 
