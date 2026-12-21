@@ -1,6 +1,6 @@
 # XBT patches to rust-lightning
 
-`xbt-patches` (also published as `xbt-patches-0.2.9`) is [`lightningdevkit/rust-lightning`](https://github.com/lightningdevkit/rust-lightning)
+`xbt-patches` is [`lightningdevkit/rust-lightning`](https://github.com/lightningdevkit/rust-lightning)
 **v0.2.9** with changes that make LDK speak Lightning on the Bitcoin BLAKE2b chain (XBT). (The same work on v0.2.7 is the
 tag `xbt-patches-v0.2.7`.) Every changed line carries a `// FORTIS XBT: <why>` comment; this file lists them.
 
