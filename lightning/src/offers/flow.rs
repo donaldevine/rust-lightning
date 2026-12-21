@@ -15,6 +15,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 
 use bitcoin::block::Header;
+use bitcoin::BlockHash; // FORTIS XBT: best_block_updated_with_hash
 use bitcoin::constants::ChainHash;
 use bitcoin::secp256k1::{self, PublicKey, Secp256k1};
 
@@ -107,6 +108,10 @@ where
 	pending_dns_onion_messages: Mutex<Vec<(DNSResolverMessage, MessageSendInstructions)>>,
 
 	logger: L,
+
+	// FORTIS XBT: whether invoices built by this flow carry `option_blake2b`; set from
+	// `UserConfig::is_xbt` by `ChannelManager` via `with_xbt`.
+	xbt: bool,
 }
 
 impl<MR: Deref, L: Deref> OffersMessageFlow<MR, L>
@@ -145,7 +150,16 @@ where
 			async_receive_offer_cache: Mutex::new(AsyncReceiveOfferCache::new()),
 
 			logger,
+
+			xbt: false, // FORTIS XBT: plain Bitcoin unless `with_xbt(true)`
 		}
+	}
+
+	/// FORTIS XBT: makes every BOLT 12 invoice and static invoice this flow builds require
+	/// `option_blake2b` when `xbt` is set.
+	pub fn with_xbt(mut self, xbt: bool) -> Self {
+		self.xbt = xbt;
+		self
 	}
 
 	/// If we are an async recipient, on startup we'll interactively build offers and static invoices
@@ -211,10 +225,18 @@ where
 	/// Must be called whenever a new chain tip becomes available. May be skipped
 	/// for intermediary blocks.
 	pub fn best_block_updated(&self, header: &Header, height: u32) {
+		// FORTIS XBT: the id is computed only on this path.
+		self.best_block_updated_with_hash(header, header.block_hash(), height)
+	}
+
+	/// [`Self::best_block_updated`], with the block's id as given by the chain source rather than
+	/// computed from `header`.
+	// FORTIS XBT: was `best_block_updated`; an XBT block's id is not `header.block_hash()`.
+	pub fn best_block_updated_with_hash(&self, header: &Header, block_hash: BlockHash, height: u32) {
 		let timestamp = &self.highest_seen_timestamp;
 		let block_time = header.time as usize;
 
-		*self.best_block.write().unwrap() = BestBlock::new(header.block_hash(), height);
+		*self.best_block.write().unwrap() = BestBlock::new(block_hash, height);
 
 		loop {
 			// Update timestamp to be the max of its current value and the block
@@ -663,6 +685,9 @@ where
 		self.create_offer_builder_intern(&*entropy_source, |_, _, _| {
 			Ok(message_paths_to_always_online_node)
 		})
+		// FORTIS XBT: option_blake2b in async receive offers. The other offers get it in
+		// ChannelManager's builder macros; this one is built here, from the server's paths.
+		.map(|(builder, nonce)| (builder.xbt_blake2b(self.xbt), nonce))
 	}
 
 	fn create_refund_builder_intern<ES: Deref, PF, I>(
@@ -887,7 +912,7 @@ where
 			offer_nonce,
 			secp_ctx,
 		)
-		.map(|inv| inv.allow_mpp().relative_expiry(relative_expiry_secs))
+		.map(|inv| inv.allow_mpp().xbt_blake2b(self.xbt).relative_expiry(relative_expiry_secs)) // FORTIS XBT: option_blake2b
 	}
 
 	/// Creates an [`InvoiceBuilder`] using the provided [`Refund`].
@@ -954,6 +979,8 @@ where
 			entropy,
 		)?;
 
+		let builder = builder.xbt_blake2b(self.xbt); // FORTIS XBT: option_blake2b
+
 		Ok(builder.into())
 	}
 
@@ -1015,7 +1042,7 @@ where
 			);
 			builder
 				.map(InvoiceBuilder::<DerivedSigningPubkey>::from)
-				.and_then(|builder| builder.allow_mpp().build_and_sign(secp_ctx))
+				.and_then(|builder| builder.allow_mpp().xbt_blake2b(self.xbt).build_and_sign(secp_ctx)) // FORTIS XBT: option_blake2b
 				.map_err(InvoiceError::from)
 		} else {
 			#[cfg(feature = "std")]
@@ -1024,7 +1051,7 @@ where
 			let builder = invoice_request.respond_with_no_std(payment_paths, payment_hash, created_at);
 			builder
 				.map(InvoiceBuilder::<ExplicitSigningPubkey>::from)
-				.and_then(|builder| builder.allow_mpp().build())
+				.and_then(|builder| builder.allow_mpp().xbt_blake2b(self.xbt).build()) // FORTIS XBT: option_blake2b
 				.map_err(InvoiceError::from)
 				.and_then(|invoice| {
 					#[cfg(c_bindings)]

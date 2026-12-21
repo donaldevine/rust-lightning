@@ -3973,7 +3973,7 @@ where
 			ChainHash::using_genesis_block(params.network), params.best_block,
 			our_network_pubkey, current_timestamp, expanded_inbound_key,
 			node_signer.get_receive_auth_key(), secp_ctx.clone(), message_router, logger.clone(),
-		);
+		).with_xbt(config.is_xbt()); // FORTIS XBT: option_blake2b in BOLT 12 invoices
 
 		ChannelManager {
 			config: RwLock::new(config),
@@ -4784,6 +4784,13 @@ where
 		};
 
 		let mut peer_state = peer_state_mutex.lock().unwrap();
+		// FORTIS XBT: an XBT node splices only with the peers on its allow-list. (Checked under
+		// the peer locks, the order `internal_splice_init` takes them in with the config.)
+		if !self.xbt_splice_allowed(counterparty_node_id) {
+			return Err(APIError::APIMisuseError {
+				err: "splicing not allowed with this peer on XBT".to_owned(),
+			});
+		}
 		if !peer_state.latest_features.supports_splicing() {
 			return Err(APIError::ChannelUnavailable {
 				err: "Peer does not support splicing".to_owned(),
@@ -9710,12 +9717,14 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 			if signing_session.has_local_contribution() {
 				let mut pending_events = self.pending_events.lock().unwrap();
 				let unsigned_transaction = signing_session.unsigned_tx().tx().clone();
+				let prevouts = signing_session.unsigned_tx().prevouts(); // FORTIS XBT: for 0x21 wallet signatures
 				let event_action = (
 					Event::FundingTransactionReadyForSigning {
 						unsigned_transaction,
 						counterparty_node_id,
 						channel_id: channel.context.channel_id(),
 						user_channel_id: channel.context.get_user_id(),
+						prevouts, // FORTIS XBT: as above
 					},
 					None,
 				);
@@ -10199,7 +10208,8 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 		// We can get the channel type at this point already as we'll need it immediately in both the
 		// manual and the automatic acceptance cases.
 		let channel_type = channel::channel_type_from_open_channel(
-			common_fields, &self.channel_type_features()
+			common_fields, &self.channel_type_features(),
+			self.config.read().unwrap().is_xbt() // FORTIS XBT: from config
 		).map_err(|e| MsgHandleErrInternal::from_chan_no_close(e, common_fields.temporary_channel_id))?;
 
 		// If we're doing manual acceptance checks on the channel, then defer creation until we're sure we want to accept.
@@ -11867,6 +11877,15 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 		Ok(())
 	}
 
+	/// FORTIS XBT: whether we may splice with `counterparty_node_id`: always on BTC, and on XBT
+	/// only when it is in `XbtConfig::splice_peers` (or `XbtConfig::splice_all_peers` is set).
+	fn xbt_splice_allowed(&self, counterparty_node_id: &PublicKey) -> bool {
+		match &self.config.read().unwrap().xbt {
+			Some(xbt) => xbt.splice_all_peers || xbt.splice_peers.contains(counterparty_node_id),
+			None => true,
+		}
+	}
+
 	/// Handle incoming splice request, transition channel to splice-pending (unless some check fails).
 	#[rustfmt::skip]
 	fn internal_splice_init(&self, counterparty_node_id: &PublicKey, msg: &msgs::SpliceInit) -> Result<(), MsgHandleErrInternal> {
@@ -11897,6 +11916,11 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 				}
 
 				if let Some(ref mut funded_channel) = chan_entry.get_mut().as_funded_mut() {
+					// FORTIS XBT: an XBT node answers a peer off its splice allow-list with tx_abort.
+					if !self.xbt_splice_allowed(counterparty_node_id) {
+						let err = funded_channel.refuse_xbt_splice_init();
+						try_channel_entry!(self, peer_state, Err::<(), _>(err), chan_entry);
+					}
 					let init_res = funded_channel.splice_init(
 						msg, our_funding_contribution, &self.signer_provider, &self.entropy_source,
 						&self.get_our_node_id(), &self.logger
@@ -12642,6 +12666,10 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 				min_final_cltv_expiry_delta.map(|x| x.saturating_add(3)).unwrap_or(MIN_FINAL_CLTV_EXPIRY_DELTA).into()
 			);
 
+		if self.config.read().unwrap().is_xbt() {
+			invoice = invoice.require_blake2b(); // FORTIS XBT: BOLT 11 option_blake2b from config
+		}
+
 		if let Some(invoice_expiry_delta_secs) = invoice_expiry_delta_secs{
 			invoice = invoice.expiry_time(Duration::from_secs(invoice_expiry_delta_secs.into()));
 		}
@@ -12740,6 +12768,7 @@ macro_rules! create_offer_builder { ($self: ident, $builder: ty) => {
 		let builder = $self.flow.create_offer_builder(
 			&*$self.entropy_source, $self.get_peers_for_blinded_path()
 		)?;
+		let builder = builder.xbt_blake2b($self.config.read().unwrap().is_xbt()); // FORTIS XBT: option_blake2b in offers
 
 		Ok(builder.into())
 	}
@@ -12765,6 +12794,7 @@ macro_rules! create_offer_builder { ($self: ident, $builder: ty) => {
 		let builder = $self.flow.create_offer_builder_using_router(
 			router, &*$self.entropy_source, $self.get_peers_for_blinded_path()
 		)?;
+		let builder = builder.xbt_blake2b($self.config.read().unwrap().is_xbt()); // FORTIS XBT: option_blake2b in offers
 
 		Ok(builder.into())
 	}
@@ -12821,6 +12851,7 @@ macro_rules! create_refund_builder { ($self: ident, $builder: ty) => {
 			entropy, amount_msats, absolute_expiry,
 			payment_id, $self.get_peers_for_blinded_path()
 		)?;
+		let builder = builder.xbt_blake2b($self.config.read().unwrap().is_xbt()); // FORTIS XBT: option_blake2b in refunds
 
 		let _persistence_guard = PersistenceNotifierGuard::notify_on_drop($self);
 
@@ -12865,6 +12896,7 @@ macro_rules! create_refund_builder { ($self: ident, $builder: ty) => {
 			router, entropy, amount_msats, absolute_expiry,
 			payment_id, $self.get_peers_for_blinded_path()
 		)?;
+		let builder = builder.xbt_blake2b($self.config.read().unwrap().is_xbt()); // FORTIS XBT: option_blake2b in refunds
 
 		let _persistence_guard = PersistenceNotifierGuard::notify_on_drop($self);
 
@@ -13104,6 +13136,7 @@ where
 		let builder = self.flow.create_invoice_request_builder(
 			offer, nonce, payment_id,
 		)?;
+		let builder = builder.xbt_blake2b(self.config.read().unwrap().is_xbt()); // FORTIS XBT: option_blake2b in invoice requests
 
 		let builder = match quantity {
 			None => builder,
@@ -14216,13 +14249,18 @@ where
 	MR::Target: MessageRouter,
 	L::Target: Logger,
 {
-	#[rustfmt::skip]
 	fn transactions_confirmed(&self, header: &Header, txdata: &TransactionData, height: u32) {
+		// FORTIS XBT: the id is computed only on this path; the sync passes the index's.
+		self.transactions_confirmed_with_hash(header, header.block_hash(), txdata, height)
+	}
+
+	// FORTIS XBT: was `transactions_confirmed`; the block's id is now given, not computed.
+	#[rustfmt::skip]
+	fn transactions_confirmed_with_hash(&self, _header: &Header, block_hash: BlockHash, txdata: &TransactionData, height: u32) {
 		// Note that we MUST NOT end up calling methods on self.chain_monitor here - we're called
 		// during initialization prior to the chain_monitor being fully configured in some cases.
 		// See the docs for `ChannelManagerReadArgs` for more.
 
-		let block_hash = header.block_hash();
 		log_trace!(self.logger, "{} transactions included in block {} at height {} provided", txdata.len(), block_hash, height);
 
 		let _persistence_guard =
@@ -14248,13 +14286,18 @@ where
 		}
 	}
 
-	#[rustfmt::skip]
 	fn best_block_updated(&self, header: &Header, height: u32) {
+		// FORTIS XBT: the id is computed only on this path; the sync passes the index's.
+		self.best_block_updated_with_hash(header, header.block_hash(), height)
+	}
+
+	// FORTIS XBT: was `best_block_updated`; the block's id is now given, not computed.
+	#[rustfmt::skip]
+	fn best_block_updated_with_hash(&self, header: &Header, block_hash: BlockHash, height: u32) {
 		// Note that we MUST NOT end up calling methods on self.chain_monitor here - we're called
 		// during initialization prior to the chain_monitor being fully configured in some cases.
 		// See the docs for `ChannelManagerReadArgs` for more.
 
-		let block_hash = header.block_hash();
 		log_trace!(self.logger, "New best block: {} at height {}", block_hash, height);
 
 		let _persistence_guard =
@@ -14332,7 +14375,8 @@ where
 		}
 		max_time!(self.highest_seen_timestamp);
 
-		self.flow.best_block_updated(header, height);
+		// FORTIS XBT: the given id, not one computed from the header.
+		self.flow.best_block_updated_with_hash(header, block_hash, height);
 	}
 
 	fn get_relevant_txids(&self) -> Vec<(Txid, u32, Option<BlockHash>)> {
@@ -15388,6 +15432,30 @@ where
 					&self.logger, None, None, Some(invoice.payment_hash()),
 				);
 
+				// FORTIS XBT: XBT keeps BTC's chain hash, so `option_blake2b` is all that marks an
+				// invoice as ours. Paying a BTC invoice would lose the money: abandon the payment
+				// (before any HTLC, and before `Event::InvoiceReceived` when handling manually).
+				if self.config.read().unwrap().is_xbt()
+					&& !invoice.invoice_features().supports_blake2b()
+				{
+					log_error!(logger, "XBT: invoice without option_blake2b");
+					self.abandon_payment_with_reason(
+						payment_id, PaymentFailureReason::UnexpectedError,
+					);
+					return None;
+				}
+				// FORTIS XBT: the mirror: a BTC node refuses an XBT invoice (either blake2b bit),
+				// before any HTLC and before `Event::InvoiceReceived`.
+				if !self.config.read().unwrap().is_xbt() // FORTIS XBT: as above
+					&& invoice.invoice_features().supports_blake2b() // FORTIS XBT: as above
+				{ // FORTIS XBT: as above
+					log_error!(logger, "BTC: invoice with option_blake2b"); // FORTIS XBT: as above
+					self.abandon_payment_with_reason( // FORTIS XBT: as above
+						payment_id, PaymentFailureReason::UnexpectedError, // FORTIS XBT: as above
+					); // FORTIS XBT: as above
+					return None; // FORTIS XBT: as above
+				} // FORTIS XBT: as above
+
 				if self.config.read().unwrap().manually_handle_bolt12_invoices {
 					// Update the corresponding entry in `PendingOutboundPayment` for this invoice.
 					// This ensures that event generation remains idempotent in case we receive
@@ -15409,6 +15477,26 @@ where
 					Some(OffersContext::OutboundPayment { payment_id, .. }) => payment_id,
 					_ => return None
 				};
+				// FORTIS XBT: as for `OffersMessage::Invoice` above.
+				if self.config.read().unwrap().is_xbt()
+					&& !invoice.invoice_features().supports_blake2b()
+				{
+					log_error!(self.logger, "XBT: invoice without option_blake2b");
+					self.abandon_payment_with_reason(
+						payment_id, PaymentFailureReason::UnexpectedError,
+					);
+					return None;
+				}
+				// FORTIS XBT: the mirror, as for `OffersMessage::Invoice` above.
+				if !self.config.read().unwrap().is_xbt() // FORTIS XBT: as above
+					&& invoice.invoice_features().supports_blake2b() // FORTIS XBT: as above
+				{ // FORTIS XBT: as above
+					log_error!(self.logger, "BTC: invoice with option_blake2b"); // FORTIS XBT: as above
+					self.abandon_payment_with_reason( // FORTIS XBT: as above
+						payment_id, PaymentFailureReason::UnexpectedError, // FORTIS XBT: as above
+					); // FORTIS XBT: as above
+					return None; // FORTIS XBT: as above
+				} // FORTIS XBT: as above
 				let res = self.initiate_async_payment(&invoice, payment_id);
 				handle_pay_invoice_res!(res, invoice, self.logger);
 			},
@@ -15798,7 +15886,8 @@ pub fn provided_init_features(config: &UserConfig) -> InitFeatures {
 	features.set_quiescence_optional();
 	features.set_splicing_optional();
 
-	if config.channel_handshake_config.negotiate_anchors_zero_fee_htlc_tx {
+	// FORTIS XBT: an XBT node does not advertise anchor channel types.
+	if !config.is_xbt() && config.channel_handshake_config.negotiate_anchors_zero_fee_htlc_tx {
 		features.set_anchors_zero_fee_htlc_tx_optional();
 	}
 	#[cfg(dual_funding)]
@@ -15806,12 +15895,20 @@ pub fn provided_init_features(config: &UserConfig) -> InitFeatures {
 		features.set_dual_fund_optional();
 	}
 
-	if config.channel_handshake_config.negotiate_anchor_zero_fee_commitments {
+	// FORTIS XBT: an XBT node does not advertise anchor channel types.
+	if !config.is_xbt() && config.channel_handshake_config.negotiate_anchor_zero_fee_commitments {
 		features.set_anchor_zero_fee_commitments_optional();
 	}
 
 	if config.enable_htlc_hold {
 		features.set_htlc_hold_optional();
+	}
+
+	// FORTIS XBT: BOLT 9 (lightning-blake2b): MUST set bit 512 in init
+	// and node_announcement; signal option_unified_sigs.
+	if config.is_xbt() { // FORTIS XBT: per-node config instead of the spike's global switch
+		features.set_blake2b_required();
+		features.set_unified_sigs_optional();
 	}
 
 	features
@@ -18155,6 +18252,7 @@ where
 			args.message_router,
 			args.logger.clone(),
 		)
+		.with_xbt(args.config.is_xbt()) // FORTIS XBT: option_blake2b in BOLT 12 invoices
 		.with_async_payments_offers_cache(async_receive_offer_cache);
 
 		let channel_manager = ChannelManager {

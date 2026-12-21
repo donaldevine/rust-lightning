@@ -1537,11 +1537,14 @@ impl EcdsaChannelSigner for InMemorySigner {
 		let channel_funding_redeemscript =
 			make_funding_redeemscript(&funding_pubkey, &counterparty_keys.funding_pubkey);
 
+		// FORTIS XBT: every signature sent to the peer follows the channel type.
+		let unified = crate::xbt::is_unified(&channel_parameters.channel_type_features);
 		let built_tx = trusted_tx.built_transaction();
 		let commitment_sig = built_tx.sign_counterparty_commitment(
 			&funding_key,
 			&channel_funding_redeemscript,
 			channel_parameters.channel_value_satoshis,
+			unified, // FORTIS XBT: channel type
 			secp_ctx,
 		);
 		let commitment_txid = built_tx.txid;
@@ -1567,15 +1570,13 @@ impl EcdsaChannelSigner for InMemorySigner {
 			} else {
 				EcdsaSighashType::All
 			};
-			let htlc_sighash = hash_to_message!(
-				&sighash::SighashCache::new(&htlc_tx)
-					.p2wsh_signature_hash(
-						0,
-						&htlc_redeemscript,
-						htlc.to_bitcoin_amount(),
-						htlc_sighashtype
-					)
-					.unwrap()[..]
+			let htlc_sighash = crate::xbt::p2wsh_sighash(
+				&htlc_tx,
+				0,
+				&htlc_redeemscript,
+				htlc.to_bitcoin_amount(),
+				htlc_sighashtype,
+				unified, // FORTIS XBT: channel type
 			);
 			let holder_htlc_key = chan_utils::derive_private_key(
 				&secp_ctx,
@@ -1601,10 +1602,14 @@ impl EcdsaChannelSigner for InMemorySigner {
 		let funding_redeemscript =
 			make_funding_redeemscript(&funding_pubkey, &counterparty_keys.funding_pubkey);
 		let trusted_tx = commitment_tx.trust();
+		// FORTIS XBT: the holder commitment carries the peer's signature too, so ours matches it.
+		let unified = crate::xbt::is_unified(&channel_parameters.channel_type_features);
+		debug_assert_eq!(unified, crate::xbt::is_unified(trusted_tx.channel_type_features()));
 		Ok(trusted_tx.built_transaction().sign_holder_commitment(
 			&funding_key,
 			&funding_redeemscript,
 			channel_parameters.channel_value_satoshis,
+			unified, // FORTIS XBT: channel type
 			&self,
 			secp_ctx,
 		))
@@ -1624,10 +1629,14 @@ impl EcdsaChannelSigner for InMemorySigner {
 		let funding_redeemscript =
 			make_funding_redeemscript(&funding_pubkey, &counterparty_keys.funding_pubkey);
 		let trusted_tx = commitment_tx.trust();
+		// FORTIS XBT: the holder commitment carries the peer's signature too, so ours matches it.
+		let unified = crate::xbt::is_unified(&channel_parameters.channel_type_features);
+		debug_assert_eq!(unified, crate::xbt::is_unified(trusted_tx.channel_type_features()));
 		Ok(trusted_tx.built_transaction().sign_holder_commitment(
 			&funding_key,
 			&funding_redeemscript,
 			channel_parameters.channel_value_satoshis,
+			unified, // FORTIS XBT: channel type
 			&self,
 			secp_ctx,
 		))
@@ -1742,20 +1751,21 @@ impl EcdsaChannelSigner for InMemorySigner {
 		assert!(channel_parameters.is_populated(), "Channel parameters must be fully populated");
 
 		let witness_script = htlc_descriptor.witness_script(secp_ctx);
-		let sighash = &sighash::SighashCache::new(&*htlc_tx)
-			.p2wsh_signature_hash(
-				input,
-				&witness_script,
-				htlc_descriptor.htlc.to_bitcoin_amount(),
-				EcdsaSighashType::All,
-			)
-			.map_err(|_| ())?;
+		// FORTIS XBT: the holder's own HTLC signature is a bilateral
+		// one too (0x21 under option_unified_sigs, BOLT 3).
+		let sighash = crate::xbt::p2wsh_sighash(
+			&*htlc_tx,
+			input,
+			&witness_script,
+			htlc_descriptor.htlc.to_bitcoin_amount(),
+			EcdsaSighashType::All,
+			crate::xbt::is_unified(&channel_parameters.channel_type_features), // FORTIS XBT: channel type
+		);
 		let our_htlc_private_key = chan_utils::derive_private_key(
 			&secp_ctx,
 			&htlc_descriptor.per_commitment_point,
 			&self.htlc_base_key,
 		);
-		let sighash = hash_to_message!(sighash.as_byte_array());
 		Ok(sign_with_aux_rand(&secp_ctx, &sighash, &our_htlc_private_key, &self))
 	}
 
@@ -1820,6 +1830,7 @@ impl EcdsaChannelSigner for InMemorySigner {
 			&funding_key,
 			&channel_funding_redeemscript,
 			channel_parameters.channel_value_satoshis,
+			crate::xbt::is_unified(&channel_parameters.channel_type_features), // FORTIS XBT: channel type
 			secp_ctx,
 		))
 	}
@@ -1851,7 +1862,9 @@ impl EcdsaChannelSigner for InMemorySigner {
 
 	fn sign_splice_shared_input(
 		&self, channel_parameters: &ChannelTransactionParameters, tx: &Transaction,
-		input_index: usize, secp_ctx: &Secp256k1<secp256k1::All>,
+		input_index: usize,
+		prevouts: &[TxOut], // FORTIS XBT: every input's prevout, for the unified digest
+		secp_ctx: &Secp256k1<secp256k1::All>,
 	) -> Signature {
 		assert!(channel_parameters.is_populated(), "Channel parameters must be fully populated");
 		assert_eq!(
@@ -1869,15 +1882,27 @@ impl EcdsaChannelSigner for InMemorySigner {
 			&channel_parameters.counterparty_pubkeys().expect(MISSING_PARAMS_ERR).funding_pubkey;
 		let funding_redeemscript =
 			make_funding_redeemscript(&funding_pubkey, counterparty_funding_key);
-		let sighash = &sighash::SighashCache::new(tx)
-			.p2wsh_signature_hash(
-				input_index,
-				&funding_redeemscript,
-				Amount::from_sat(channel_parameters.channel_value_satoshis),
-				EcdsaSighashType::All,
-			)
-			.unwrap()[..];
-		let msg = hash_to_message!(sighash);
+		// FORTIS XBT (to the end of the function): the digest is the unified one over every
+		// prevout when the channel type has `option_unified_sigs`, BIP 143 otherwise (which reads
+		// only this input's prevout, so it is the same digest as before). The shared prevout
+		// must be the funding output being spent.
+		assert_eq!(prevouts.len(), tx.input.len(), "a prevout for every input");
+		assert_eq!(
+			prevouts[input_index],
+			TxOut {
+				value: Amount::from_sat(channel_parameters.channel_value_satoshis),
+				script_pubkey: funding_redeemscript.to_p2wsh(),
+			}
+		);
+		let unified = crate::xbt::is_unified(&channel_parameters.channel_type_features);
+		let msg = crate::xbt::sighash_with_prevouts(
+			tx,
+			prevouts,
+			input_index,
+			&funding_redeemscript,
+			EcdsaSighashType::All,
+			unified,
+		);
 		sign(secp_ctx, &msg, &funding_key)
 	}
 }
