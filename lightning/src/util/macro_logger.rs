@@ -210,7 +210,7 @@ macro_rules! log_given_level {
 #[macro_export]
 macro_rules! log_error {
 	($logger: expr, $($arg:tt)*) => (
-		$crate::log_given_level!($logger, $crate::util::logger::Level::Error, $($arg)*);
+		$crate::log_given_level!($logger, $crate::util::logger::Level::Error, $($arg)*)
 	)
 }
 
@@ -218,7 +218,7 @@ macro_rules! log_error {
 #[macro_export]
 macro_rules! log_warn {
 	($logger: expr, $($arg:tt)*) => (
-		$crate::log_given_level!($logger, $crate::util::logger::Level::Warn, $($arg)*);
+		$crate::log_given_level!($logger, $crate::util::logger::Level::Warn, $($arg)*)
 	)
 }
 
@@ -226,7 +226,7 @@ macro_rules! log_warn {
 #[macro_export]
 macro_rules! log_info {
 	($logger: expr, $($arg:tt)*) => (
-		$crate::log_given_level!($logger, $crate::util::logger::Level::Info, $($arg)*);
+		$crate::log_given_level!($logger, $crate::util::logger::Level::Info, $($arg)*)
 	)
 }
 
@@ -234,7 +234,7 @@ macro_rules! log_info {
 #[macro_export]
 macro_rules! log_debug {
 	($logger: expr, $($arg:tt)*) => (
-		$crate::log_given_level!($logger, $crate::util::logger::Level::Debug, $($arg)*);
+		$crate::log_given_level!($logger, $crate::util::logger::Level::Debug, $($arg)*)
 	)
 }
 
@@ -250,7 +250,7 @@ macro_rules! log_trace {
 #[macro_export]
 macro_rules! log_gossip {
 	($logger: expr, $($arg:tt)*) => (
-		$crate::log_given_level!($logger, $crate::util::logger::Level::Gossip, $($arg)*);
+		$crate::log_given_level!($logger, $crate::util::logger::Level::Gossip, $($arg)*)
 	)
 }
 
@@ -267,7 +267,7 @@ mod tests {
 
 	#[test]
 	fn debug_msg_truncates_at_limit() {
-		let s: String = core::iter::repeat('a').take(LOG_MSG_MAX_LEN + 100).collect();
+		let s = "a".repeat(LOG_MSG_MAX_LEN + 100);
 		let result = DebugMsg(&s).to_string();
 		// Should be exactly LOG_MSG_MAX_LEN 'a's followed by "..."
 		assert_eq!(result.len(), LOG_MSG_MAX_LEN + 3);
@@ -276,7 +276,7 @@ mod tests {
 
 	#[test]
 	fn debug_msg_no_truncation_at_exact_limit() {
-		let s: String = core::iter::repeat('a').take(LOG_MSG_MAX_LEN).collect();
+		let s = "a".repeat(LOG_MSG_MAX_LEN);
 		let result = DebugMsg(&s).to_string();
 		assert_eq!(result.len(), LOG_MSG_MAX_LEN);
 		assert!(!result.ends_with("..."));
@@ -298,7 +298,7 @@ mod tests {
 	#[test]
 	fn debug_msg_multibyte_unicode() {
 		// Each emoji is multiple bytes but one character
-		let s: String = core::iter::repeat('\u{1F600}').take(LOG_MSG_MAX_LEN + 10).collect();
+		let s = "\u{1F600}".repeat(LOG_MSG_MAX_LEN + 10);
 		let result = DebugMsg(&s).to_string();
 		let char_count: usize = result.chars().count();
 		// LOG_MSG_MAX_LEN emoji chars + 3 chars for "..."

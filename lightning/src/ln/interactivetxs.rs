@@ -137,6 +137,11 @@ pub(crate) enum AbortReason {
 	DuplicateFundingOutput,
 	/// More than one funding (shared) input found.
 	DuplicateFundingInput,
+	/// We already signed a commitment transaction for the negotiated transaction in a negotiation
+	/// that was abandoned.
+	PreviouslySignedTransaction,
+	/// Too many negotiations were abandoned after we signed a commitment transaction for them.
+	TooManyAbandonedNegotiations,
 	/// Internal error
 	InternalError(&'static str),
 	/// FORTIS XBT: the peer is not on this XBT node's splice allow-list
@@ -199,6 +204,12 @@ impl Display for AbortReason {
 				f.write_str("More than one funding output found")
 			},
 			AbortReason::DuplicateFundingInput => f.write_str("More than one funding input found"),
+			AbortReason::PreviouslySignedTransaction => f.write_str(
+				"Negotiated transaction was already signed for in an abandoned negotiation",
+			),
+			AbortReason::TooManyAbandonedNegotiations => {
+				f.write_str("Too many negotiations were abandoned after we signed for them")
+			},
 			// FORTIS XBT: the allow-list refusal
 			AbortReason::XbtSpliceNotAllowed => {
 				f.write_str("splicing not allowed with this peer on XBT")

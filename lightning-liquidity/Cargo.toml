@@ -1,6 +1,6 @@
 [package]
 name = "lightning-liquidity"
-version = "0.2.7"
+version = "0.2.9"
 authors = ["John Cantrell <johncantrell97@gmail.com>", "Elias Rohrer <dev@tnull.de>"]
 homepage = "https://lightningdevkit.org/"
 license = "MIT OR Apache-2.0"
@@ -38,7 +38,6 @@ lightning = { version = "0.2.0", path = "../lightning", default-features = false
 lightning-invoice = { version = "0.34.0", path = "../lightning-invoice", default-features = false, features = ["serde", "std"] }
 lightning-persister = { version = "0.2.0", path = "../lightning-persister", default-features = false }
 
-proptest = "1.0.0"
 tokio = { version = "1.35", default-features = false, features = [ "rt-multi-thread", "time", "sync", "macros" ] }
 parking_lot = { version = "0.12", default-features = false }
 

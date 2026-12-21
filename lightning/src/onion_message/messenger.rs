@@ -498,6 +498,9 @@ pub enum MessageSendInstructions {
 	/// DoS protection, forwards should never be buffered internally and instead will either be
 	/// dropped or generate an [`Event::OnionMessageIntercepted`] if the next-hop node is
 	/// disconnected.
+	///
+	/// The final hop's payload is marked with the BOLT 4 `forwarded_message` TLV, allowing us to
+	/// recognize the message should the destination path lead back to us.
 	ForwardedMessage {
 		/// The destination where we need to send the forwarded onion message.
 		destination: Destination,
@@ -1065,6 +1068,36 @@ where
 	NS::Target: NodeSigner,
 	NL::Target: NodeIdLookUp,
 {
+	create_onion_message_with_forward_marker(
+		entropy_source,
+		node_signer,
+		node_id_lookup,
+		secp_ctx,
+		path,
+		contents,
+		reply_path,
+		false,
+	)
+}
+
+/// Same as [`create_onion_message`], but with `forwarded` set, the final hop's payload is marked
+/// with the `forwarded_message` TLV, indicating we are sending the message on behalf of another
+/// node.
+fn create_onion_message_with_forward_marker<
+	ES: Deref,
+	NS: Deref,
+	NL: Deref,
+	T: OnionMessageContents,
+>(
+	entropy_source: &ES, node_signer: &NS, node_id_lookup: &NL,
+	secp_ctx: &Secp256k1<secp256k1::All>, path: OnionMessagePath, contents: T,
+	reply_path: Option<BlindedMessagePath>, forwarded: bool,
+) -> Result<(PublicKey, OnionMessage, Vec<SocketAddress>), SendError>
+where
+	ES::Target: EntropySource,
+	NS::Target: NodeSigner,
+	NL::Target: NodeIdLookUp,
+{
 	let OnionMessagePath { intermediate_nodes, mut destination, first_node_addresses } = path;
 	if let Destination::BlindedPath(ref path) = destination {
 		if path.blinded_hops().is_empty() {
@@ -1122,6 +1155,7 @@ where
 		contents,
 		reply_path,
 		&blinding_secret,
+		forwarded,
 	)?;
 
 	let prng_seed = entropy_source.get_secure_random_bytes();
@@ -1218,6 +1252,7 @@ where
 		Ok((
 			Payload::Receive {
 				message,
+				forwarded_message,
 				control_tlvs: ReceiveControlTlvs::Unblinded(ReceiveTlvs { context }),
 				reply_path,
 				control_tlvs_authenticated,
@@ -1225,6 +1260,19 @@ where
 			None,
 		)) => match (message, context) {
 			(ParsedOnionMessageContents::Offers(msg), Some(MessageContext::Offers(ctx))) => {
+				// A message we forwarded on behalf of an async recipient is marked as such, since
+				// the recipient-provided forwarding path is opaque to us and may lead back to one
+				// of our own `StaticInvoiceRequested` paths, which would otherwise result in the
+				// message being handled as a new invoice request and forwarded again in a loop.
+				if forwarded_message.is_some()
+					&& matches!(ctx, OffersContext::StaticInvoiceRequested { .. })
+				{
+					log_trace!(
+						logger,
+						"Ignoring an offers message that we forwarded which arrived back at us on a static invoice request path"
+					);
+					return Err(());
+				}
 				match ctx {
 					OffersContext::InvoiceRequest { .. } => {
 						// Note: We introduced the `control_tlvs_authenticated` check in LDK v0.2
@@ -1533,7 +1581,7 @@ where
 		let logger = WithContext::from(&self.logger, first_hop, None, None);
 
 		log_trace!(logger, "Constructing onion message {}: {:?}", log_suffix, contents);
-		let (first_node_id, onion_message, addresses) = create_onion_message(
+		let (first_node_id, onion_message, addresses) = create_onion_message_with_forward_marker(
 			&self.entropy_source,
 			&self.node_signer,
 			&self.node_id_lookup,
@@ -1541,6 +1589,7 @@ where
 			path,
 			contents,
 			reply_path,
+			is_forward,
 		)
 		.map_err(|e| {
 			log_warn!(logger, "Failed to create onion message with {:?} {}", e, log_suffix);
@@ -1641,7 +1690,7 @@ where
 		&self, onion_message: OnionMessage, first_node_id: PublicKey, addresses: Vec<SocketAddress>,
 	) -> Result<SendSuccess, SendError> {
 		let mut message_recipients = self.message_recipients.lock().unwrap();
-		if outbound_buffer_full(&first_node_id, &message_recipients) {
+		if outbound_buffer_full(&first_node_id, true, &message_recipients) {
 			return Err(SendError::BufferFull);
 		}
 
@@ -1678,7 +1727,7 @@ where
 		};
 
 		let mut message_recipients = self.message_recipients.lock().unwrap();
-		if outbound_buffer_full(&next_node_id, &message_recipients) {
+		if outbound_buffer_full(&next_node_id, false, &message_recipients) {
 			log_trace!(
 				self.logger,
 				"Dropping forwarded onion message to peer {}: outbound buffer full {}",
@@ -1739,7 +1788,7 @@ where
 		&self, message: OnionMessage, peer_node_id: &PublicKey,
 	) -> Result<(), SendError> {
 		let mut message_recipients = self.message_recipients.lock().unwrap();
-		if outbound_buffer_full(&peer_node_id, &message_recipients) {
+		if outbound_buffer_full(&peer_node_id, false, &message_recipients) {
 			return Err(SendError::BufferFull);
 		}
 
@@ -1979,15 +2028,35 @@ where
 
 const MAX_TOTAL_BUFFER_SIZE: usize = (1 << 20) * 128;
 pub(super) const MAX_PER_PEER_BUFFER_SIZE: usize = (1 << 10) * 256;
+/// Peers we aren't connected to may only consume this many buffered bytes. The first hop of a
+/// reply is chosen by the sender of the message being replied to, so without this limit a
+/// requester could have us buffer messages for any number of nodes we aren't connected to, up to
+/// [`MAX_TOTAL_BUFFER_SIZE`], by naming a new node id in every reply path.
+pub(super) const MAX_PENDING_CONNECTION_BUFFER_SIZE: usize = MAX_TOTAL_BUFFER_SIZE / 2;
 
+/// Returns true if buffering another onion message for `peer_node_id` would exceed one of the
+/// outbound buffer limits. `may_buffer_for_unconnected_peer` should only be true if the caller
+/// would buffer the message for `peer_node_id` even if we aren't connected to it; only such
+/// messages are also limited by [`MAX_PENDING_CONNECTION_BUFFER_SIZE`], which caps how much we
+/// buffer for peers we aren't connected to overall.
 fn outbound_buffer_full(
-	peer_node_id: &PublicKey, buffer: &HashMap<PublicKey, OnionMessageRecipient>,
+	peer_node_id: &PublicKey, may_buffer_for_unconnected_peer: bool,
+	buffer: &HashMap<PublicKey, OnionMessageRecipient>,
 ) -> bool {
 	let mut total_buffered_bytes = 0;
 	let mut peer_buffered_bytes = 0;
+	let mut unconnected_buffered_bytes = 0;
+	let mut peer_is_connected = false;
 	for (pk, peer_buf) in buffer {
+		let is_connected = peer_buf.is_connected();
+		if pk == peer_node_id {
+			peer_is_connected = is_connected;
+		}
 		for om in peer_buf.pending_messages() {
 			let om_len = om.serialized_length();
+			if !is_connected {
+				unconnected_buffered_bytes += om_len;
+			}
 			if pk == peer_node_id {
 				peer_buffered_bytes += om_len;
 			}
@@ -2000,7 +2069,11 @@ fn outbound_buffer_full(
 			}
 		}
 	}
-	false
+	// The unconnected-peer budget must not block messages for peers we are connected to, so it
+	// only applies once the walk has established whether `peer_node_id` is connected.
+	may_buffer_for_unconnected_peer
+		&& !peer_is_connected
+		&& unconnected_buffered_bytes >= MAX_PENDING_CONNECTION_BUFFER_SIZE
 }
 
 impl<
@@ -2462,7 +2535,7 @@ fn packet_payloads_and_keys<
 	S: secp256k1::Signing + secp256k1::Verification,
 >(
 	secp_ctx: &Secp256k1<S>, unblinded_path: Vec<PublicKey>, destination: Destination, message: T,
-	mut reply_path: Option<BlindedMessagePath>, session_priv: &SecretKey,
+	mut reply_path: Option<BlindedMessagePath>, session_priv: &SecretKey, forwarded: bool,
 ) -> Result<(Vec<(Payload<T>, [u8; 32])>, Vec<onion_utils::OnionKeys>), SendError> {
 	let num_hops = unblinded_path.len() + destination.num_hops();
 	let mut payloads = Vec::with_capacity(num_hops);
@@ -2539,10 +2612,12 @@ fn packet_payloads_and_keys<
 		},
 	);
 
+	let forwarded_message = if forwarded { Some(()) } else { None };
 	if let Some(control_tlvs) = final_control_tlvs {
 		payloads.push((
 			Payload::Receive {
 				control_tlvs,
+				forwarded_message,
 				reply_path: reply_path.take(),
 				message,
 				control_tlvs_authenticated: false,
@@ -2553,6 +2628,7 @@ fn packet_payloads_and_keys<
 		payloads.push((
 			Payload::Receive {
 				control_tlvs: ReceiveControlTlvs::Unblinded(ReceiveTlvs { context: None }),
+				forwarded_message,
 				reply_path: reply_path.take(),
 				message,
 				control_tlvs_authenticated: false,

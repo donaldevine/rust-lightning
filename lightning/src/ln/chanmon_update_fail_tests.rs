@@ -19,26 +19,31 @@ use crate::chain::channelmonitor::{
 };
 use crate::chain::transaction::OutPoint;
 use crate::chain::{ChannelMonitorUpdateStatus, Listen, Watch};
-use crate::events::{ClosureReason, Event, HTLCHandlingFailureType, HTLCHandlingFailureReason, PaymentPurpose};
+use crate::events::{
+	ClosureReason, Event, HTLCHandlingFailureReason, HTLCHandlingFailureType, PaymentPurpose,
+};
 use crate::ln::channel::AnnouncementSigsState;
 use crate::ln::channelmanager::{PaymentId, RAACommitmentOrder, RecipientOnionFields, Retry};
-use crate::ln::{msgs, LocalHTLCFailureReason};
 use crate::ln::msgs::{
 	BaseMessageHandler, ChannelMessageHandler, MessageSendEvent, RoutingMessageHandler,
 };
 use crate::ln::types::ChannelId;
+use crate::ln::{msgs, LocalHTLCFailureReason};
 use crate::routing::router::{PaymentParameters, RouteParameters};
 use crate::sign::NodeSigner;
 use crate::types::string::UntrustedString;
 use crate::util::native_async::FutureQueue;
 use crate::util::persist::{
-	MonitorName, MonitorUpdatingPersisterAsync, CHANNEL_MONITOR_PERSISTENCE_PRIMARY_NAMESPACE,
-	CHANNEL_MONITOR_PERSISTENCE_SECONDARY_NAMESPACE,
+	KVStoreSync, MonitorName, MonitorUpdatingPersisterAsync,
+	ARCHIVED_CHANNEL_MONITOR_PERSISTENCE_PRIMARY_NAMESPACE,
+	ARCHIVED_CHANNEL_MONITOR_PERSISTENCE_SECONDARY_NAMESPACE,
+	CHANNEL_MONITOR_PERSISTENCE_PRIMARY_NAMESPACE, CHANNEL_MONITOR_PERSISTENCE_SECONDARY_NAMESPACE,
 	CHANNEL_MONITOR_UPDATE_PERSISTENCE_PRIMARY_NAMESPACE,
 };
 use crate::util::ser::{ReadableArgs, Writeable};
 use crate::util::test_channel_signer::TestChannelSigner;
 use crate::util::test_utils::TestBroadcaster;
+use crate::util::wakers::Notifier;
 use bitcoin::constants::genesis_block;
 use bitcoin::hash_types::BlockHash;
 use bitcoin::network::Network;
@@ -147,8 +152,7 @@ fn test_monitor_and_persister_update_fail() {
 				}
 				logger.assert_log_regex(
 					"lightning::chain::chainmonitor",
-					regex::Regex::new("Failed to update ChannelMonitor for channel [0-9a-f]*.")
-						.unwrap(),
+					regex::Regex::new("Failed to update ChannelMonitor").unwrap(),
 					1,
 				);
 
@@ -3433,6 +3437,262 @@ fn test_inbound_reload_without_init_mon() {
 	do_test_inbound_reload_without_init_mon(false, false);
 }
 
+/// Opens a channel from `nodes[0]` to `nodes[1]`, leaving `nodes[0]` (if `outbound`) or `nodes[1]`
+/// waiting on the persistence of its initial `ChannelMonitor`.
+fn open_channel_with_pending_init_mon(
+	nodes: &Vec<Node>, chanmon_cfgs: &Vec<TestChanMonCfg>, outbound: bool,
+) -> ChannelId {
+	let node_a_id = nodes[0].node.get_our_node_id();
+	let node_b_id = nodes[1].node.get_our_node_id();
+
+	nodes[0].node.create_channel(node_b_id, 100000, 10001, 43, None, None).unwrap();
+	let open_channel = get_event_msg!(nodes[0], MessageSendEvent::SendOpenChannel, node_b_id);
+	nodes[1].node.handle_open_channel(node_a_id, &open_channel);
+	let accept_channel = get_event_msg!(nodes[1], MessageSendEvent::SendAcceptChannel, node_a_id);
+	nodes[0].node.handle_accept_channel(node_b_id, &accept_channel);
+
+	let (temporary_channel_id, funding_tx, ..) =
+		create_funding_transaction(&nodes[0], &node_b_id, 100000, 43);
+	nodes[0]
+		.node
+		.funding_transaction_generated(temporary_channel_id, node_b_id, funding_tx.clone())
+		.unwrap();
+	check_added_monitors(&nodes[0], 0);
+
+	let funding_created_msg =
+		get_event_msg!(nodes[0], MessageSendEvent::SendFundingCreated, node_b_id);
+	if !outbound {
+		chanmon_cfgs[1].persister.set_update_ret(ChannelMonitorUpdateStatus::InProgress);
+	}
+	nodes[1].node.handle_funding_created(node_a_id, &funding_created_msg);
+	check_added_monitors(&nodes[1], 1);
+	if outbound {
+		expect_channel_pending_event(&nodes[1], &node_a_id);
+	}
+
+	// nodes[1] happily sends its funding_signed even if its awaiting the persistence of the
+	// initial ChannelMonitor, while nodes[0] will not broadcast the funding transaction until its
+	// initial ChannelMonitor is persisted.
+	let funding_signed_msg =
+		get_event_msg!(nodes[1], MessageSendEvent::SendFundingSigned, node_a_id);
+	if outbound {
+		chanmon_cfgs[0].persister.set_update_ret(ChannelMonitorUpdateStatus::InProgress);
+	}
+	nodes[0].node.handle_funding_signed(node_b_id, &funding_signed_msg);
+	check_added_monitors(&nodes[0], 1);
+	let funding_txn = nodes[0].tx_broadcaster.txn_broadcasted.lock().unwrap().split_off(0);
+	if outbound {
+		assert!(funding_txn.is_empty());
+	} else {
+		assert_eq!(funding_txn.len(), 1);
+		expect_channel_pending_event(&nodes[0], &node_b_id);
+	}
+
+	let pending_node = if outbound { &nodes[0] } else { &nodes[1] };
+	assert!(pending_node.node.get_and_clear_pending_msg_events().is_empty());
+	assert!(pending_node.node.get_and_clear_pending_events().is_empty());
+
+	funding_signed_msg.channel_id
+}
+
+fn do_test_shutdown_without_init_mon(outbound: bool, persisted_update_id: Option<u64>) {
+	// Test that if our counterparty sends a `shutdown` while the persistence of the initial
+	// ChannelMonitor is stored async, we force-close the channel rather than generating a
+	// `ChannelMonitorUpdate` (e.g. to pick a shutdown scriptpubkey), which would prevent us
+	// from dropping the channel if we restart with the latest `ChannelManager` but the
+	// `ChannelMonitor` persistence never completed. As with any other close during the initial
+	// persistence, the closing update is handed to the `ChainMonitor` but not tracked as
+	// in-flight.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+
+	let persister;
+	let new_chain_monitor;
+
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let node_reload;
+
+	let mut nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+	// `node` is the node which is waiting on its initial ChannelMonitor persistence.
+	let (node, peer) = if outbound { (0, 1) } else { (1, 0) };
+	let node_id = nodes[node].node.get_our_node_id();
+	let peer_id = nodes[peer].node.get_our_node_id();
+
+	let chan_id = open_channel_with_pending_init_mon(&nodes, &chanmon_cfgs, outbound);
+	let initial_mon_ser = get_monitor!(nodes[node], chan_id).encode();
+
+	// The closing ChannelMonitorUpdate is still handed to the ChainMonitor, closing the
+	// ChannelMonitor it holds.
+	chanmon_cfgs[node].persister.set_update_ret(ChannelMonitorUpdateStatus::InProgress);
+	nodes[peer].node.close_channel(&chan_id, &node_id).unwrap();
+	let shutdown = get_event_msg!(nodes[peer], MessageSendEvent::SendShutdown, node_id);
+	nodes[node].node.handle_shutdown(peer_id, &shutdown);
+	check_added_monitors(&nodes[node], 1);
+	assert_eq!(get_monitor!(nodes[node], chan_id).get_latest_update_id(), 1);
+	// As the funder we never broadcasted the funding transaction, and thus discard it.
+	let events_count = if outbound { 2 } else { 1 };
+	check_closed_event(
+		&nodes[node],
+		events_count,
+		ClosureReason::ProcessingError {
+			err: "Got shutdown request while the initial ChannelMonitor persistence is pending"
+				.to_owned(),
+		},
+		outbound,
+		&[peer_id],
+		100000,
+	);
+	nodes[node].node.get_and_clear_pending_msg_events();
+
+	if persisted_update_id == Some(1) {
+		// If the persistence of both the initial ChannelMonitor and the closing update complete
+		// there is nothing left to do.
+		let chain_monitor = &nodes[node].chain_monitor.chain_monitor;
+		chain_monitor.channel_monitor_updated(chan_id, 0).unwrap();
+		chain_monitor.channel_monitor_updated(chan_id, 1).unwrap();
+		assert!(nodes[node].node.get_and_clear_pending_msg_events().is_empty());
+		assert!(nodes[node].node.get_and_clear_pending_events().is_empty());
+	}
+	let closed_mon_ser = get_monitor!(nodes[node], chan_id).encode();
+	nodes[node].tx_broadcaster.txn_broadcasted.lock().unwrap().clear();
+
+	let node_ser = nodes[node].node.encode();
+	let mons = match persisted_update_id {
+		None => {
+			// The test framework checks that watched_txn/outputs match the monitor set, which
+			// they will not, so we have to clear them here.
+			nodes[node].chain_source.watched_txn.lock().unwrap().clear();
+			nodes[node].chain_source.watched_outputs.lock().unwrap().clear();
+			Vec::new()
+		},
+		Some(0) => vec![&initial_mon_ser[..]],
+		Some(1) => vec![&closed_mon_ser[..]],
+		_ => panic!(),
+	};
+	reload_node!(nodes[node], &node_ser, &mons, persister, new_chain_monitor, node_reload);
+	nodes[node].node.test_process_background_events();
+	if persisted_update_id == Some(0) {
+		check_added_monitors(&nodes[node], 1);
+		nodes[node].tx_broadcaster.txn_broadcasted.lock().unwrap().clear();
+	} else {
+		check_added_monitors(&nodes[node], 0);
+	}
+	if persisted_update_id.is_some() {
+		assert_eq!(get_monitor!(nodes[node], chan_id).get_latest_update_id(), 1);
+	}
+	assert!(nodes[node].node.get_and_clear_pending_events().is_empty());
+	assert!(nodes[node].node.list_channels().is_empty());
+}
+
+#[test]
+fn test_shutdown_without_init_mon() {
+	for outbound in [true, false] {
+		do_test_shutdown_without_init_mon(outbound, None);
+		do_test_shutdown_without_init_mon(outbound, Some(0));
+		do_test_shutdown_without_init_mon(outbound, Some(1));
+	}
+}
+
+fn do_test_close_without_init_mon(
+	outbound: bool, peer_closes: bool, persisted_update_id: Option<u64>,
+) {
+	// Test that if a channel is closed while the persistence of the initial ChannelMonitor is
+	// stored async, we do not treat the closing ChannelMonitorUpdate as in-flight, as there will
+	// be no ChannelMonitor to replay it against if we restart with the latest ChannelManager but
+	// the ChannelMonitor persistence never completed (`persisted_update_id` of `None`). If only
+	// the initial ChannelMonitor made it to disk, it should instead be closed on startup.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+
+	let persister;
+	let new_chain_monitor;
+
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let node_reload;
+
+	let mut nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+	// `node` is the node which is waiting on its initial ChannelMonitor persistence.
+	let (node, peer) = if outbound { (0, 1) } else { (1, 0) };
+	let peer_id = nodes[peer].node.get_our_node_id();
+
+	let chan_id = open_channel_with_pending_init_mon(&nodes, &chanmon_cfgs, outbound);
+	let initial_mon_ser = get_monitor!(nodes[node], chan_id).encode();
+
+	// The closing ChannelMonitorUpdate is still handed to the ChainMonitor, closing the
+	// ChannelMonitor it holds.
+	chanmon_cfgs[node].persister.set_update_ret(ChannelMonitorUpdateStatus::InProgress);
+	let reason = if peer_closes {
+		let err_msg = msgs::ErrorMessage { channel_id: chan_id, data: "Hi".to_owned() };
+		nodes[node].node.handle_error(peer_id, &err_msg);
+		ClosureReason::CounterpartyForceClosed { peer_msg: UntrustedString("Hi".to_owned()) }
+	} else {
+		let message = "Channel force-closed".to_owned();
+		nodes[node]
+			.node
+			.force_close_broadcasting_latest_txn(&chan_id, &peer_id, message.clone())
+			.unwrap();
+		ClosureReason::HolderForceClosed { broadcasted_latest_txn: Some(true), message }
+	};
+	check_added_monitors(&nodes[node], 1);
+	assert_eq!(get_monitor!(nodes[node], chan_id).get_latest_update_id(), 1);
+	// As the funder we never broadcasted the funding transaction, and thus discard it.
+	let events_count = if outbound { 2 } else { 1 };
+	check_closed_event(&nodes[node], events_count, reason, outbound, &[peer_id], 100000);
+	nodes[node].node.get_and_clear_pending_msg_events();
+
+	if persisted_update_id == Some(1) {
+		// If the persistence of both the initial ChannelMonitor and the closing update complete
+		// there is nothing left to do.
+		let chain_monitor = &nodes[node].chain_monitor.chain_monitor;
+		chain_monitor.channel_monitor_updated(chan_id, 0).unwrap();
+		chain_monitor.channel_monitor_updated(chan_id, 1).unwrap();
+		assert!(nodes[node].node.get_and_clear_pending_msg_events().is_empty());
+		assert!(nodes[node].node.get_and_clear_pending_events().is_empty());
+	}
+	let closed_mon_ser = get_monitor!(nodes[node], chan_id).encode();
+	nodes[node].tx_broadcaster.txn_broadcasted.lock().unwrap().clear();
+
+	let node_ser = nodes[node].node.encode();
+	let mons = match persisted_update_id {
+		None => {
+			// The test framework checks that watched_txn/outputs match the monitor set, which
+			// they will not, so we have to clear them here.
+			nodes[node].chain_source.watched_txn.lock().unwrap().clear();
+			nodes[node].chain_source.watched_outputs.lock().unwrap().clear();
+			Vec::new()
+		},
+		Some(0) => vec![&initial_mon_ser[..]],
+		Some(1) => vec![&closed_mon_ser[..]],
+		_ => panic!(),
+	};
+	reload_node!(nodes[node], &node_ser, &mons, persister, new_chain_monitor, node_reload);
+	nodes[node].node.test_process_background_events();
+	if persisted_update_id == Some(0) {
+		check_added_monitors(&nodes[node], 1);
+		nodes[node].tx_broadcaster.txn_broadcasted.lock().unwrap().clear();
+	} else {
+		check_added_monitors(&nodes[node], 0);
+	}
+	if persisted_update_id.is_some() {
+		assert_eq!(get_monitor!(nodes[node], chan_id).get_latest_update_id(), 1);
+	}
+	assert!(nodes[node].node.get_and_clear_pending_events().is_empty());
+	assert!(nodes[node].node.list_channels().is_empty());
+}
+
+#[test]
+fn test_close_without_init_mon() {
+	for outbound in [true, false] {
+		for peer_closes in [true, false] {
+			do_test_close_without_init_mon(outbound, peer_closes, None);
+			do_test_close_without_init_mon(outbound, peer_closes, Some(0));
+			do_test_close_without_init_mon(outbound, peer_closes, Some(1));
+		}
+	}
+}
+
 #[derive(PartialEq, Eq)]
 enum BlockedUpdateComplMode {
 	Async,
@@ -4545,6 +4805,104 @@ fn test_claim_to_closed_channel_blocks_forwarded_preimage_removal() {
 }
 
 #[test]
+fn test_claim_to_closed_channel_with_reused_temporary_channel_id() {
+	// A new, unfunded channel may sit in `channel_by_id` under the ID of a closed channel if that
+	// ID is reused as the `temporary_channel_id`. We reject such `open_channel`s from our
+	// counterparty as we may still need to update the closed channel's `ChannelMonitor`, but if
+	// an unfunded channel shares its ID anyway, previously, when we then had to claim an HTLC
+	// which had been received on the closed channel we'd find the unfunded channel, conclude
+	// there was nothing to do, and never write the preimage to the closed channel's
+	// `ChannelMonitor`, losing the HTLC once it timed out on-chain.
+	// This tests that we reject such `open_channel`s, and that claims still reach the closed
+	// channel's `ChannelMonitor` if an unfunded channel shares its ID anyway.
+	let chanmon_cfgs = create_chanmon_cfgs(3);
+	let node_cfgs = create_node_cfgs(3, &chanmon_cfgs);
+	let legacy_cfg = test_default_channel_config();
+	let node_chanmgrs =
+		create_node_chanmgrs(3, &node_cfgs, &[Some(legacy_cfg.clone()), Some(legacy_cfg), None]);
+	let nodes = create_network(3, &node_cfgs, &node_chanmgrs);
+
+	let node_a_id = nodes[0].node.get_our_node_id();
+	let node_b_id = nodes[1].node.get_our_node_id();
+	let node_c_id = nodes[2].node.get_our_node_id();
+
+	// First open channels, route a payment, and force-close the first hop.
+	let chan_a =
+		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, 1_000_000, 500_000_000);
+	let chan_b =
+		create_announced_chan_between_nodes_with_value(&nodes, 1, 2, 1_000_000, 500_000_000);
+
+	let (payment_preimage, payment_hash, ..) =
+		route_payment(&nodes[0], &[&nodes[1], &nodes[2]], 1_000_000);
+
+	let message = "Channel force-closed".to_owned();
+	nodes[0]
+		.node
+		.force_close_broadcasting_latest_txn(&chan_a.2, &node_b_id, message.clone())
+		.unwrap();
+	check_added_monitors(&nodes[0], 1);
+	let a_reason = ClosureReason::HolderForceClosed { broadcasted_latest_txn: Some(true), message };
+	check_closed_event(&nodes[0], 1, a_reason, false, &[node_b_id], 1000000);
+	check_closed_broadcast(&nodes[0], 1, true);
+
+	let as_commit_tx = nodes[0].tx_broadcaster.txn_broadcasted.lock().unwrap().split_off(0);
+	assert_eq!(as_commit_tx.len(), 1);
+
+	mine_transaction(&nodes[1], &as_commit_tx[0]);
+	let b_reason = ClosureReason::CommitmentTxConfirmed;
+	check_closed_event(&nodes[1], 1, b_reason, false, &[node_a_id], 1000000);
+	check_closed_broadcast(&nodes[1], 1, true);
+	check_added_monitors(&nodes[1], 1);
+
+	// Now have A try to open a new channel with B, reusing the closed channel's ID as the
+	// `temporary_channel_id`. B should reject it as it may still need to update the closed
+	// channel's `ChannelMonitor`.
+	nodes[0].node.create_channel(node_b_id, 100_000, 0, 42, Some(chan_a.2), None).unwrap();
+	let open_channel = get_event_msg!(nodes[0], MessageSendEvent::SendOpenChannel, node_b_id);
+	nodes[1].node.handle_open_channel(node_a_id, &open_channel);
+	assert!(nodes[1].node.get_and_clear_pending_events().is_empty());
+	let msg_events = nodes[1].node.get_and_clear_pending_msg_events();
+	assert_eq!(msg_events.len(), 1);
+	match &msg_events[0] {
+		MessageSendEvent::HandleError {
+			action: msgs::ErrorAction::SendErrorMessage { msg },
+			node_id,
+		} => {
+			assert_eq!(*node_id, node_a_id);
+			assert_eq!(msg.channel_id, chan_a.2);
+		},
+		_ => panic!("Unexpected event"),
+	}
+
+	// Still, have B itself open a new (never funded) channel to A under the closed channel's ID
+	// so that an unfunded channel sits in `channel_by_id` under that ID.
+	nodes[1].node.create_channel(node_a_id, 100_000, 0, 42, Some(chan_a.2), None).unwrap();
+	get_event_msg!(nodes[1], MessageSendEvent::SendOpenChannel, node_a_id);
+
+	// Claim the payment on C and give B the preimage for it. B must write the preimage to the
+	// closed channel A's `ChannelMonitor` (rather than doing nothing because it found the
+	// unfunded channel under the same ID), and release the `Event::PaymentForwarded` once it
+	// has.
+	nodes[2].node.claim_funds(payment_preimage);
+	check_added_monitors(&nodes[2], 1);
+	expect_payment_claimed!(nodes[2], payment_hash, 1_000_000);
+
+	let mut updates = get_htlc_update_msgs(&nodes[2], &node_b_id);
+	nodes[1].node.handle_update_fulfill_htlc(node_c_id, updates.update_fulfill_htlcs.remove(0));
+	check_added_monitors(&nodes[1], 1);
+	assert!(get_monitor!(nodes[1], chan_a.2).get_stored_preimages().contains_key(&payment_hash));
+	expect_payment_forwarded!(nodes[1], nodes[0], nodes[2], None, true, false);
+
+	// With the preimage durably in channel A's `ChannelMonitor` the RAA for channel B is no
+	// longer blocked and we can let the preimage go from channel B's `ChannelMonitor`.
+	do_commitment_signed_dance(&nodes[1], &nodes[2], &updates.commitment_signed, false, false);
+	assert!(!get_monitor!(nodes[1], chan_b.2)
+		.get_all_current_outbound_htlcs()
+		.iter()
+		.any(|(_, (_, preimage))| *preimage == Some(payment_preimage)));
+}
+
+#[test]
 fn test_claim_to_closed_channel_blocks_claimed_event() {
 	// One of the last features for async persistence we implemented was the correct blocking of
 	// event(s) until the preimage for a claimed HTLC is durably on disk in a ChannelMonitor for a
@@ -4911,6 +5269,18 @@ fn native_async_persist() {
 		Arc::clone(&tx_broadcaster),
 		Arc::clone(&fee_estimator),
 	);
+	// A second persister over the same store, used below to spawn persistence operations directly
+	// once `native_async_persister` has been moved into the `ChainMonitor`.
+	let direct_persister = MonitorUpdatingPersisterAsync::new(
+		Arc::clone(&kv_store),
+		Arc::clone(&persist_futures),
+		Arc::clone(&logger),
+		42,
+		Arc::clone(&keys_manager),
+		Arc::clone(&keys_manager),
+		Arc::clone(&tx_broadcaster),
+		Arc::clone(&fee_estimator),
+	);
 	let chain_source = test_utils::TestChainSource::new(Network::Testnet);
 	let async_chain_monitor = ChainMonitor::new_async_beta(
 		Some(&chain_source),
@@ -4926,6 +5296,7 @@ fn native_async_persist() {
 	// isn't returned until the write is completed (via `complete_all_async_writes`) and the future
 	// is `poll`ed (which a background spawn should do automatically in production, but which is
 	// needed to get the future completion through to the `ChainMonitor`).
+	let monitor_alias = monitor.clone();
 	let write_status = async_chain_monitor.watch_channel(chan_id, monitor).unwrap();
 	assert_eq!(write_status, ChannelMonitorUpdateStatus::InProgress);
 
@@ -5054,6 +5425,35 @@ fn native_async_persist() {
 	} else {
 		panic!();
 	}
+
+	// Finally, confirm that a fresh monitor is refused from persisting under a key which has an
+	// archived monitor, leaving the persistence in progress forever rather than aliasing the
+	// archived monitor. `native_async_persister` was moved into the `ChainMonitor` above, so a
+	// second persister over the same store is used to spawn the persistence directly.
+	let monitor_name = MonitorName::V1Channel(funding_txo);
+	KVStoreSync::write(
+		&*kv_store,
+		ARCHIVED_CHANNEL_MONITOR_PERSISTENCE_PRIMARY_NAMESPACE,
+		ARCHIVED_CHANNEL_MONITOR_PERSISTENCE_SECONDARY_NAMESPACE,
+		&key,
+		monitor_alias.encode(),
+	)
+	.unwrap();
+
+	direct_persister.spawn_async_persist_new_channel(
+		monitor_name,
+		&monitor_alias,
+		Arc::new(Notifier::new()),
+	);
+	persist_futures.poll_futures();
+	assert_eq!(persist_futures.pending_futures(), 0);
+	assert!(kv_store
+		.list_pending_async_writes(
+			CHANNEL_MONITOR_PERSISTENCE_PRIMARY_NAMESPACE,
+			CHANNEL_MONITOR_PERSISTENCE_SECONDARY_NAMESPACE,
+			&key,
+		)
+		.is_empty());
 }
 
 #[test]
@@ -5164,13 +5564,23 @@ fn test_mpp_claim_to_holding_cell() {
 	claim_payment(&nodes[2], &[&nodes[3]], preimage_2);
 }
 
-#[test]
-fn test_stale_manager_with_since_applied_blocked_mon_update() {
+#[derive(Clone, Copy, PartialEq)]
+enum StaleManagerHtlcState {
+	// The HTLC was in the holding cell of the stale `ChannelManager` and has since been committed
+	// to the counterparty.
+	InHoldingCell,
+	// The HTLC was added in a blocked `ChannelMonitorUpdate` of the stale `ChannelManager` and the
+	// update has since been applied to the `ChannelMonitor`.
+	InBlockedMonUpdate,
+}
+
+fn do_test_stale_manager_with_since_sent_htlc(stale_manager_htlc_state: StaleManagerHtlcState) {
 	// When a `ChannelManager` is stale compared to a `ChannelMonitor`, it force-closes the channel
 	// on startup and fails backwards any HTLCs the counterparty was never committed to, including
-	// HTLCs added in a blocked `ChannelMonitorUpdate`. A blocked update may have since been
-	// applied to the `ChannelMonitor` and its commitment transaction sent to the counterparty, in
-	// which case the HTLCs must not be failed backwards.
+	// HTLCs in the holding cell and HTLCs added in a blocked `ChannelMonitorUpdate`. The holding
+	// cell may have since been freed or the blocked update applied to the `ChannelMonitor` and
+	// the commitment transaction sent to the counterparty, in which case the HTLCs must not be
+	// failed backwards.
 	let chanmon_cfgs = create_chanmon_cfgs(3);
 	let node_cfgs = create_node_cfgs(3, &chanmon_cfgs);
 	let persister;
@@ -5222,11 +5632,15 @@ fn test_stale_manager_with_since_applied_blocked_mon_update() {
 	nodes[1].node.process_pending_htlc_forwards();
 	check_added_monitors(&nodes[1], 0);
 	assert!(nodes[1].node.get_and_clear_pending_msg_events().is_empty());
+	let stale_node_b_ser_holding_cell = nodes[1].node.encode();
 
 	nodes[1].node.handle_revoke_and_ack(node_c_id, &cs_raa);
 	check_added_monitors(&nodes[1], 0);
 	assert!(nodes[1].node.get_and_clear_pending_msg_events().is_empty());
-	let stale_node_b_ser = nodes[1].node.encode();
+	let stale_node_b_ser = match stale_manager_htlc_state {
+		StaleManagerHtlcState::InHoldingCell => stale_node_b_ser_holding_cell,
+		StaleManagerHtlcState::InBlockedMonUpdate => nodes[1].node.encode(),
+	};
 
 	// Handling the `PaymentSent` event releases the blocked `ChannelMonitorUpdate`, after which
 	// payment 2's HTLC is sent to C. Then move the `ChannelMonitor` beyond the stale
@@ -5302,6 +5716,16 @@ fn test_stale_manager_with_since_applied_blocked_mon_update() {
 	do_commitment_signed_dance(&nodes[0], &nodes[1], &bs_claim.commitment_signed, false, false);
 	expect_payment_sent(&nodes[0], preimage_2, None, true, true);
 	expect_payment_forwarded!(nodes[1], nodes[0], nodes[2], Some(1000), false, true);
+}
+
+#[test]
+fn test_stale_manager_with_since_freed_holding_cell_htlc() {
+	do_test_stale_manager_with_since_sent_htlc(StaleManagerHtlcState::InHoldingCell);
+}
+
+#[test]
+fn test_stale_manager_with_since_applied_blocked_mon_update() {
+	do_test_stale_manager_with_since_sent_htlc(StaleManagerHtlcState::InBlockedMonUpdate);
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -5640,4 +6064,104 @@ fn test_force_close_with_blocked_raa_htlc_fail() {
 	let mut expected_payments = vec![payment_hash_2, payment_hash_3];
 	expected_payments.sort();
 	assert_eq!(failed_payments, expected_payments);
+}
+
+#[test]
+fn test_mpp_claim_completion_with_pending_claim_reusing_payment_hash() {
+	// Once the first `ChannelMonitorUpdate` of an MPP claim completes we generate the
+	// `PaymentClaimed` event, allowing another payment with the same payment hash to be received
+	// and claimed while `ChannelMonitorUpdate`s for the MPP claim's other HTLCs are still pending.
+	// Test that those completing doesn't generate the `PaymentClaimed` for the second payment
+	// before its own `ChannelMonitorUpdate` completed.
+	let chanmon_cfgs = create_chanmon_cfgs(4);
+	let node_cfgs = create_node_cfgs(4, &chanmon_cfgs);
+	let mut config = test_default_channel_config();
+	// Force the first payment to be split across both paths.
+	config.channel_handshake_config.max_inbound_htlc_value_in_flight_percent_of_channel = 10;
+	let configs: [Option<_>; 4] = core::array::from_fn(|_| Some(config.clone()));
+	let node_chanmgrs = create_node_chanmgrs(4, &node_cfgs, &configs);
+	let nodes = create_network(4, &node_cfgs, &node_chanmgrs);
+	let node_b_id = nodes[1].node.get_our_node_id();
+	let node_c_id = nodes[2].node.get_our_node_id();
+	let node_d_id = nodes[3].node.get_our_node_id();
+
+	create_announced_chan_between_nodes_with_value(&nodes, 0, 1, 100_000, 0);
+	create_announced_chan_between_nodes_with_value(&nodes, 0, 2, 100_000, 0);
+	let chan_id_bd = create_announced_chan_between_nodes_with_value(&nodes, 1, 3, 100_000, 0).2;
+	let chan_id_cd = create_announced_chan_between_nodes_with_value(&nodes, 2, 3, 100_000, 0).2;
+
+	let claimable_id = |claimable: Option<Event>| match claimable {
+		Some(Event::PaymentClaimable { payment_id: Some(payment_id), .. }) => payment_id,
+		_ => panic!("Expected a PaymentClaimable"),
+	};
+	let claimed_ids = || -> Vec<PaymentId> {
+		let events = nodes[3].node.get_and_clear_pending_events();
+		let ids = events.into_iter().map(|event| match event {
+			Event::PaymentClaimed { payment_id: Some(payment_id), .. } => payment_id,
+			_ => panic!("Unexpected event {:?}", event),
+		});
+		ids.collect()
+	};
+
+	let amt_msat = 15_000_000;
+	let (route, payment_hash, payment_preimage, payment_secret) =
+		get_route_and_payment_hash!(nodes[0], nodes[3], amt_msat);
+	assert_eq!(route.paths.len(), 2);
+	let onion = RecipientOnionFields::secret_only(payment_secret);
+	nodes[0].node.send_payment_with_route(route, payment_hash, onion, PaymentId([1; 32])).unwrap();
+	check_added_monitors(&nodes[0], 2);
+	let mut send_events = nodes[0].node.get_and_clear_pending_msg_events();
+	let node_b_msgs = remove_first_msg_event_to_node(&node_b_id, &mut send_events);
+	let node_c_msgs = remove_first_msg_event_to_node(&node_c_id, &mut send_events);
+	let path = &[&nodes[1], &nodes[3]];
+	let args = PassAlongPathArgs::new(&nodes[0], path, amt_msat, payment_hash, node_b_msgs)
+		.with_payment_secret(payment_secret)
+		.without_claimable_event();
+	do_pass_along_path(args);
+	let path = &[&nodes[2], &nodes[3]];
+	let args = PassAlongPathArgs::new(&nodes[0], path, amt_msat, payment_hash, node_c_msgs)
+		.with_payment_secret(payment_secret);
+	let mpp_id = claimable_id(do_pass_along_path(args));
+
+	// Claim the MPP payment, completing only the first of its two `ChannelMonitorUpdate`s.
+	chanmon_cfgs[3].persister.set_update_ret(ChannelMonitorUpdateStatus::InProgress);
+	chanmon_cfgs[3].persister.set_update_ret(ChannelMonitorUpdateStatus::InProgress);
+	nodes[3].node.claim_funds(payment_preimage);
+	check_added_monitors(&nodes[3], 2);
+	assert!(nodes[3].node.get_and_clear_pending_events().is_empty());
+
+	nodes[3].chain_monitor.complete_sole_pending_chan_update(&chan_id_bd);
+	assert_eq!(claimed_ids(), [mpp_id]);
+	// We don't bother delivering the claims to the other nodes.
+	nodes[3].node.get_and_clear_pending_msg_events();
+
+	// Now receive a second payment with the same payment hash over a new channel, and claim it.
+	let chan_id_ad = create_announced_chan_between_nodes_with_value(&nodes, 0, 3, 1_000_000, 0).2;
+	let (route, _, _, _) = get_route_and_payment_hash!(nodes[0], nodes[3], amt_msat);
+	assert_eq!(route.paths.len(), 1);
+	assert_eq!(route.paths[0].hops.len(), 1);
+	let onion = RecipientOnionFields::secret_only(payment_secret);
+	nodes[0].node.send_payment_with_route(route, payment_hash, onion, PaymentId([2; 32])).unwrap();
+	check_added_monitors(&nodes[0], 1);
+	let mut send_events = nodes[0].node.get_and_clear_pending_msg_events();
+	let node_d_msgs = remove_first_msg_event_to_node(&node_d_id, &mut send_events);
+	let path = &[&nodes[3]];
+	let args = PassAlongPathArgs::new(&nodes[0], path, amt_msat, payment_hash, node_d_msgs)
+		.with_payment_secret(payment_secret);
+	let second_id = claimable_id(do_pass_along_path(args));
+	assert_ne!(mpp_id, second_id);
+
+	chanmon_cfgs[3].persister.set_update_ret(ChannelMonitorUpdateStatus::InProgress);
+	nodes[3].node.claim_funds(payment_preimage);
+	check_added_monitors(&nodes[3], 1);
+	assert!(nodes[3].node.get_and_clear_pending_events().is_empty());
+
+	// The MPP claim's last `ChannelMonitorUpdate` completing shouldn't generate an event.
+	nodes[3].chain_monitor.complete_sole_pending_chan_update(&chan_id_cd);
+	assert!(nodes[3].node.get_and_clear_pending_events().is_empty());
+
+	nodes[3].chain_monitor.complete_sole_pending_chan_update(&chan_id_ad);
+	assert_eq!(claimed_ids(), [second_id]);
+
+	nodes[3].node.get_and_clear_pending_msg_events();
 }

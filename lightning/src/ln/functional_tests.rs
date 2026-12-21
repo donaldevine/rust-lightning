@@ -12,7 +12,7 @@
 //! claim outputs on-chain.
 
 use crate::chain;
-use crate::chain::chaininterface::LowerBoundedFeeEstimator;
+use crate::chain::chaininterface::{LowerBoundedFeeEstimator, FEERATE_FLOOR_SATS_PER_KW};
 use crate::chain::channelmonitor;
 use crate::chain::channelmonitor::{
 	Balance, ANTI_REORG_DELAY, CLTV_CLAIM_BUFFER, COUNTERPARTY_CLAIMABLE_WITHIN_BLOCKS_PINNABLE,
@@ -592,7 +592,14 @@ fn test_preimage_claim_reconfirmed_before_event_handled() {
 	// A sees B's commitment transaction confirm.
 	mine_transaction(&nodes[0], &node_1_txn[0]);
 	check_closed_broadcast(&nodes[0], 1, true);
-	check_closed_event(&nodes[0], 1, ClosureReason::CommitmentTxConfirmed, false, &[node_b_id], 100_000);
+	check_closed_event(
+		&nodes[0],
+		1,
+		ClosureReason::CommitmentTxConfirmed,
+		false,
+		&[node_b_id],
+		100_000,
+	);
 	check_added_monitors(&nodes[0], 1);
 
 	// A sees the HTLC-Success confirm, which queues a claim event for the `ChannelManager`. Before
@@ -1285,12 +1292,30 @@ pub fn do_test_multiple_package_conflicts(p2a_anchor: bool) {
 	check_spends!(timeout_tx[0], node2_commit_tx);
 	assert_eq!(timeout_tx[0].input.len(), 1);
 
-	// After one block, node 1 should also attempt to claim package 2.
+	// After one block, node 1 should also attempt to claim package 2. Raise the fee estimate
+	// first so that the claim is funded well above the feerate floor, and lower it again once
+	// the claim's feerate has been committed, so that we can check below that the fresh claim
+	// of the surviving inputs is funded at the feerate the evicted claim was funded at rather
+	// than at the current, lower estimate.
+	*nodes[1].fee_estimator.sat_per_kw.lock().unwrap() = 1000;
 	connect_blocks(&nodes[1], 1);
 	let timeout_tx = nodes[1].tx_broadcaster.txn_broadcast();
 	assert_eq!(timeout_tx.len(), 1);
 	check_spends!(timeout_tx[0], node2_commit_tx);
 	assert_eq!(timeout_tx[0].input.len(), 2);
+	// All of the claim's inputs spend the commitment transaction, so we can compute the
+	// feerate it was funded at from its outputs.
+	let evicted_claim_feerate_sat_per_kw = {
+		let tx = &timeout_tx[0];
+		let input_amount_sats = tx
+			.input
+			.iter()
+			.map(|txin| node2_commit_tx.output[txin.previous_output.vout as usize].value.to_sat())
+			.sum::<u64>();
+		let output_amount_sats = tx.output.iter().map(|outp| outp.value.to_sat()).sum::<u64>();
+		(input_amount_sats - output_amount_sats) * 1000 / tx.weight().to_wu()
+	};
+	*nodes[1].fee_estimator.sat_per_kw.lock().unwrap() = FEERATE_FLOOR_SATS_PER_KW;
 
 	// Force node 2 to broadcast an aggregated HTLC-Success transaction spending HTLCs 1 and 2.
 	// This will conflict with both of node 1's HTLC packages.
@@ -1360,6 +1385,28 @@ pub fn do_test_multiple_package_conflicts(p2a_anchor: bool) {
 	for conflict_in in &conflict_tx.input {
 		assert_ne!(txins[0].previous_output, conflict_in.previous_output);
 	}
+
+	// The confirmed conflicting spend evicted the aggregated claim transaction node 1 had
+	// previously broadcast, so its remaining claim is a fresh transaction rather than an RBF
+	// replacement of the evicted one. It should thus be funded at the feerate the evicted claim
+	// was funded at -- not bumped as an RBF replacement would require, and not restarted at the
+	// current, lower fee estimate either.
+	let claim_tx = &broadcasted_txs[0];
+	let input_amount_sats =
+		node2_commit_tx.output[txins[0].previous_output.vout as usize].value.to_sat();
+	let output_amount_sats = claim_tx.output.iter().map(|outp| outp.value.to_sat()).sum::<u64>();
+	let claim_feerate_sat_per_kw =
+		(input_amount_sats - output_amount_sats) * 1000 / claim_tx.weight().to_wu();
+	// The fee is rounded down from the claim's predicted weight, which may slightly exceed the
+	// actual weight of the signed transaction, so the resulting feerate can round a bit above
+	// the feerate it was funded at.
+	assert!(
+		claim_feerate_sat_per_kw >= evicted_claim_feerate_sat_per_kw * 99 / 100
+			&& claim_feerate_sat_per_kw <= evicted_claim_feerate_sat_per_kw * 101 / 100,
+		"Claiming tx paid {} sat/kW, expected ~{} sat/kW",
+		claim_feerate_sat_per_kw,
+		evicted_claim_feerate_sat_per_kw
+	);
 
 	// Node 1 should also extract the preimages from the mined transaction and claim them upstream.
 	//
@@ -1670,17 +1717,8 @@ pub fn test_htlc_on_chain_success() {
 			_ => panic!("Unexpected event"),
 		}
 	}
-	// HTLC timeout claims for non-anchor channels are only aggregated when claimed from the
-	// remote commitment transaction.
-	let mut node_txn = nodes[0].tx_broadcaster.txn_broadcast();
-	assert_eq!(node_txn.len(), 2);
-	for tx in node_txn.iter() {
-		check_spends!(tx, node_a_commitment_tx[0]);
-		assert_ne!(tx.lock_time, LockTime::ZERO);
-		assert_eq!(tx.input[0].witness.last().unwrap().len(), OFFERED_HTLC_SCRIPT_WEIGHT);
-		assert!(tx.output[0].script_pubkey.is_p2wsh()); // revokeable output
-	}
-	assert_ne!(node_txn[0].input[0].previous_output, node_txn[1].input[0].previous_output);
+	// nodes[0] doesn't try to time out the HTLCs which nodes[1] claimed on chain.
+	assert!(nodes[0].tx_broadcaster.txn_broadcast().is_empty());
 }
 
 fn do_test_htlc_on_chain_timeout(connect_style: ConnectStyle) {
@@ -6717,8 +6755,10 @@ pub fn test_channel_conf_timeout() {
 
 	let node_a_id = nodes[0].node.get_our_node_id();
 
+	// Push an amount above our dust limit so that the initial commitment transaction has a
+	// non-dust output to us, which must not keep the monitor around once the channel is closed.
 	let funding_tx =
-		create_chan_between_nodes_with_value_init(&nodes[0], &nodes[1], 1_000_000, 100_000);
+		create_chan_between_nodes_with_value_init(&nodes[0], &nodes[1], 1_000_000, 1_000_000);
 
 	// Inbound channels which haven't advanced state at all and never were funded will generate
 	// claimable `Balance`s until they're closed.
@@ -8534,10 +8574,20 @@ pub fn test_double_partial_claim() {
 	pass_along_path(&nodes[0], path, 15_000_000, hash, Some(payment_secret), msgs, false, None);
 
 	// At this point nodes[3] has received one half of the payment, and the user goes to handle
-	// that PaymentClaimable event they got hours ago and never handled...we should refuse to claim.
+	// that PaymentClaimable event they got hours ago and never handled...we should refuse to claim
+	// the incomplete payment, leaving its HTLC in the claimable payments set.
 	nodes[3].node.claim_funds(payment_preimage);
 	check_added_monitors(&nodes[3], 0);
 	assert!(nodes[3].node.get_and_clear_pending_msg_events().is_empty());
+
+	// The remaining retry part now arrives, completing the payment and generating a new
+	// PaymentClaimable event.
+	let ev = remove_first_msg_event_to_node(&nodes[2].node.get_our_node_id(), &mut events);
+	let path = &[&nodes[2], &nodes[3]];
+	pass_along_path(&nodes[0], path, 15_000_000, hash, Some(payment_secret), ev, true, None);
+
+	// With both retry parts available, the payment can be claimed in full.
+	claim_payment_along_route(ClaimAlongRouteArgs::new(&nodes[0], paths, payment_preimage));
 }
 
 /// The possible events which may trigger a `max_dust_htlc_exposure` breach

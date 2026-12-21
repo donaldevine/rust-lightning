@@ -8,8 +8,13 @@ RUSTC_MINOR_VERSION=$(rustc --version | awk '{ split($2,a,"."); print a[2] }')
 # which we do here.
 # Further crates which appear only as dev-dependencies are pinned further down.
 function PIN_RELEASE_DEPS {
-	# Starting with version 1.39.0, the `tokio` crate has an MSRV of rustc 1.70.0
-	[ "$RUSTC_MINOR_VERSION" -lt 70 ] && cargo update -p tokio --precise "1.38.1" --verbose
+	if [ "$RUSTC_MINOR_VERSION" -lt 70 ]; then
+		# Starting with version 1.39.0, the `tokio` crate has an MSRV of rustc 1.70.0
+		cargo update -p tokio --precise "1.38.1" --verbose
+	elif [ "$RUSTC_MINOR_VERSION" -lt 85 ]; then
+		# Starting with version 1.54.0, the `tokio` crate has an MSRV of rustc 1.85.
+		cargo update -p tokio --precise "1.53.3" --quiet
+	fi
 
 	# Starting with version 1.0.229, the `serde_derive` crate has an MSRV of rustc 1.71.
 	[ "$RUSTC_MINOR_VERSION" -lt 71 ] && cargo update -p serde --precise "1.0.228" --verbose
@@ -55,12 +60,6 @@ PIN_RELEASE_DEPS # pin the release dependencies in our main workspace
 # The addr2line v0.21 crate (a dependency of `backtrace` starting with 0.3.69) relies on rustc 1.65
 [ "$RUSTC_MINOR_VERSION" -lt 65 ] && cargo update -p backtrace --precise "0.3.68" --verbose
 
-# The once_cell v1.21.0 crate (a dependency of `proptest`) relies on rustc 1.70
-[ "$RUSTC_MINOR_VERSION" -lt 70 ] && cargo update -p once_cell --precise "1.20.3" --verbose
-
-# proptest 1.3.0 requires rustc 1.64.0
-[ "$RUSTC_MINOR_VERSION" -lt 64 ] && cargo update -p proptest --precise "1.2.0" --verbose
-
 # parking_lot 0.12.4 requires rustc 1.64.0
 [ "$RUSTC_MINOR_VERSION" -lt 64 ] && cargo update -p parking_lot --precise "0.12.3" --verbose
 
@@ -72,13 +71,6 @@ PIN_RELEASE_DEPS # pin the release dependencies in our main workspace
 
 # inventory 0.3.22 requires rustc 1.68.0
 [ "$RUSTC_MINOR_VERSION" -lt 68 ] && cargo update -p inventory --precise "0.3.21" --verbose
-
-# Starting with version 0.4.0, the `getrandom` crate has an MSRV of rustc 1.85
-GETRANDOM_VERSION="$(cargo tree 2>&1 | grep -o 'getrandom v0.4.*' | tr -d ' `' | tr 'v' '@' || echo -n)"
-[ "$RUSTC_MINOR_VERSION" -lt 85 ] && cargo update -p "$GETRANDOM_VERSION" --precise 0.3.4 --verbose
-
-# rustix 1.1.5 requires rustc 1.65.0
-[ "$RUSTC_MINOR_VERSION" -lt 65 ] && cargo update -p rustix --precise "1.1.4" --verbose
 
 export RUST_BACKTRACE=1
 

@@ -1,5 +1,5 @@
-> **This is a fork, not upstream LDK.** The `xbt-patches` branch is
-> [`lightningdevkit/rust-lightning`](https://github.com/lightningdevkit/rust-lightning) **v0.2.7** with
+> **This is a fork, not upstream LDK.** The `xbt-patches-0.2.9` branch is
+> [`lightningdevkit/rust-lightning`](https://github.com/lightningdevkit/rust-lightning) **v0.2.9** with
 > changes that make it speak Lightning on the Bitcoin BLAKE2b chain (XBT) as well as on Bitcoin:
 > per-channel `SIGHASH_UNIFIED` commitment, closing and HTLC signatures (Knots PR #357), the
 > `option_blake2b` feature bit, BOLT 12 chain checks, a gossip floor height and LND interop tweaks.
